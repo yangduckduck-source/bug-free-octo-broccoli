@@ -746,6 +746,12 @@
     const px = Math.max(8, Math.round(size * S * DPR));
     ctx.drawImage(sprite(code, px), x, y, size, size);
   }
+  // 판 위의 말: 둘이서 마주 볼 때는 위쪽 사람(금빛)의 말을 180° 돌려 그 사람 쪽에서 똑바로 보이게
+  function drawBPc(code, x, y, size) {
+    if (mode !== "pvp" || code >> 3 !== 1) return drawPc(code, x, y, size);
+    ctx.save(); ctx.translate(x + size / 2, y + size / 2); ctx.rotate(Math.PI);
+    drawPc(code, -size / 2, -size / 2, size); ctx.restore();
+  }
 
   // ================= 판 배치 =================
   const SQ = 52, BX = 32, BY = 272, BS = SQ * 8, FR = 18;
@@ -1145,10 +1151,10 @@
       if (sq & 0x88) { sq += 7; continue; }
       const pc = E.board[sq]; if (!pc || hideSq.has(sq)) continue;
       const p = sqXY(sq);
-      if (sq === sel && !drag) drawPc(pc, p.x - 2, p.y - 4, SQ + 4); else drawPc(pc, p.x, p.y, SQ);
+      if (sq === sel && !drag) drawBPc(pc, p.x - 2, p.y - 4, SQ + 4); else drawBPc(pc, p.x, p.y, SQ);
     }
     // 잡힐 말은 날아온 말이 닿을 때까지 남아 있다
-    if (A && A.cap) { const p = sqXY(A.capSq); drawPc(A.cap, p.x, p.y, SQ); }
+    if (A && A.cap) { const p = sqXY(A.capSq); drawBPc(A.cap, p.x, p.y, SQ); }
     // 갈 수 있는 칸
     for (const m of targets) {
       const to = (m >> 7) & 127, p = sqXY(to), cx = p.x + SQ / 2, cy = p.y + SQ / 2;
@@ -1164,19 +1170,19 @@
     if (A) {
       const u = easeInOut(clamp((now - A.t0) / A.dur, 0, 1)), q = sqXY(A.to);
       const x = lerp(A.fromXY.x, q.x, u), y = lerp(A.fromXY.y, q.y, u) - Math.sin(u * Math.PI) * 6;
-      if (A.rook) { const r0 = sqXY(A.rook.from), r1 = sqXY(A.rook.to); drawPc(A.rook.pc, lerp(r0.x, r1.x, u), lerp(r0.y, r1.y, u), SQ); }
-      drawPc(A.pc, x - 2, y - 2, SQ + 4);
+      if (A.rook) { const r0 = sqXY(A.rook.from), r1 = sqXY(A.rook.to); drawBPc(A.rook.pc, lerp(r0.x, r1.x, u), lerp(r0.y, r1.y, u), SQ); }
+      drawBPc(A.pc, x - 2, y - 2, SQ + 4);
     }
     // 잡힌 말이 튀어 오르며 사라진다
     for (const c of capPops) {
       const u = (now - c.at) / 0.4, k = 1 + u * 0.5;
-      ctx.globalAlpha = 1 - u; drawPc(c.code, c.x + SQ / 2 - SQ * k / 2, c.y + SQ / 2 - SQ * k / 2 - u * 14, SQ * k); ctx.globalAlpha = 1;
+      ctx.globalAlpha = 1 - u; drawBPc(c.code, c.x + SQ / 2 - SQ * k / 2, c.y + SQ / 2 - SQ * k / 2 - u * 14, SQ * k); ctx.globalAlpha = 1;
     }
     // 끄는 말
     if (drag && drag.active) {
       const ov = xyToSq(drag.x, drag.y);
       if (ov >= 0 && targets.some(m => ((m >> 7) & 127) === ov)) { const p = sqXY(ov); ctx.strokeStyle = "#e6fff4"; ctx.lineWidth = 3; ctx.strokeRect(p.x + 1.5, p.y + 1.5, SQ - 3, SQ - 3); }
-      const z = SQ * 1.25; drawPc(E.board[drag.sq], drag.x - z / 2, drag.y - z / 2 - dragLift(), z);
+      const z = SQ * 1.25; drawBPc(E.board[drag.sq], drag.x - z / 2, drag.y - z / 2 - dragLift(), z);
     }
     // 불꽃
     for (const s of sparks) { ctx.globalAlpha = 1 - s.t / s.life; ctx.fillStyle = s.c; ctx.fillRect(s.x - 2, s.y - 2, 4, 4); }
