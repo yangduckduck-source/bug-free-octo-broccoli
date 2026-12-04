@@ -1,0 +1,1508 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>반도체 체스</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Black+Han+Sans&family=Orbitron:wght@700;900&display=swap">
+<style>
+  /* 웨이퍼 다이 위에서 두는 체스. 판·말·글씨를 캔버스 하나에 그리고, 소리 버튼만 문서 위에 띄운다.
+     말은 칩 위계: 킹=CPU, 퀸=GPU, 룩=DRAM, 비숍=노광기, 나이트=본딩 헤드, 폰=트랜지스터 */
+  :root {
+    color-scheme: dark;
+    --bg: #040b09;
+    --ink: #e6fff4;
+    --dim: #6fa58f;
+    --mint: #5dffc3;
+    --amber: #ffb547;
+    --gold: #ffcf3a;
+    --kr: "Black Han Sans", "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
+    --num: "Orbitron", ui-monospace, monospace;
+    --ui: -apple-system, "Apple SD Gothic Neo", "Noto Sans KR", "Malgun Gothic", sans-serif;
+  }
+  html, body { height: 100%; margin: 0; background: var(--bg); overflow: hidden; }
+  body { touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
+  canvas { display: block; position: fixed; inset: 0; width: 100%; height: 100%; }
+  #snd {
+    position: fixed; right: calc(env(safe-area-inset-right, 0px) + 12px); bottom: calc(env(safe-area-inset-bottom, 0px) + 12px);
+    font: 15px var(--kr); color: var(--ink); background: rgba(4, 20, 15, .7); border: 1.5px solid rgba(93, 255, 195, .4);
+    border-radius: 999px; padding: 8px 16px; cursor: pointer;
+  }
+  #snd:focus-visible { outline: 3px solid var(--mint); outline-offset: 2px; }
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="반도체 체스 게임 화면. 칩 모양 말을 눌러 고르고, 빛나는 칸을 눌러 옮긴다."></canvas>
+<button id="snd" type="button">소리 켬</button>
+<script src="../common/fab.js?v=9"></script>
+<script>
+(() => {
+  "use strict";
+
+  // ================= 엔진 (규칙 + 탐색) =================
+  // 0x88 보드. 이 함수 하나를 그대로 문자열로 떠서 웹 워커에서도 돌린다 (바깥 변수를 쓰지 않는다)
+  function ChessEngine() {
+    const N_OFF = [33, 31, 18, 14, -33, -31, -18, -14], K_OFF = [1, -1, 16, -16, 15, 17, -15, -17];
+    const B_OFF = [15, 17, -15, -17], R_OFF = [1, -1, 16, -16];
+    const VAL = [0, 100, 320, 330, 500, 900, 20000];
+    const b = new Int8Array(128), king = [4, 116];
+    let side = 0, castle = 0, ep = -1, half = 0, full = 1, hlo = 0, hhi = 0, hp = 0;
+    const MAXH = 4096;
+    const uMove = new Int32Array(MAXH), uCap = new Int8Array(MAXH), uCas = new Int8Array(MAXH), uEp = new Int16Array(MAXH),
+      uHalf = new Int16Array(MAXH), uLo = new Int32Array(MAXH), uHi = new Int32Array(MAXH);
+    let seed = 0x2545F491;
+    const r32 = () => { seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5; return seed | 0; };
+    const ZL = new Int32Array(2048), ZH = new Int32Array(2048), ZCL = new Int32Array(16), ZCH = new Int32Array(16), ZEL = new Int32Array(8), ZEH = new Int32Array(8);
+    for (let i = 0; i < 2048; i++) { ZL[i] = r32(); ZH[i] = r32(); }
+    for (let i = 0; i < 16; i++) { ZCL[i] = r32(); ZCH[i] = r32(); }
+    for (let i = 0; i < 8; i++) { ZEL[i] = r32(); ZEH[i] = r32(); }
+    const ZSL = r32(), ZSH = r32();
+    // 캐슬링 권리: 1=백 킹사이드 2=백 퀸사이드 4=흑 킹사이드 8=흑 퀸사이드
+    const CM = new Int8Array(128).fill(15); CM[0] = 13; CM[4] = 12; CM[7] = 14; CM[112] = 7; CM[116] = 3; CM[119] = 11;
+    const name = sq => "abcdefgh"[sq & 7] + ((sq >> 4) + 1);
+    const sqOf = s => (s.charCodeAt(1) - 49) * 16 + (s.charCodeAt(0) - 97);
+
+    function rehash() {
+      hlo = 0; hhi = 0;
+      for (let sq = 0; sq < 120; sq++) { if (sq & 0x88) { sq += 7; continue; } const p = b[sq]; if (p) { hlo ^= ZL[p << 7 | sq]; hhi ^= ZH[p << 7 | sq]; } }
+      if (side) { hlo ^= ZSL; hhi ^= ZSH; }
+      hlo ^= ZCL[castle]; hhi ^= ZCH[castle];
+      if (ep >= 0) { hlo ^= ZEL[ep & 7]; hhi ^= ZEH[ep & 7]; }
+    }
+    // 두 칸 전진한 폰 옆에 잡을 수 있는 상대 폰이 있을 때만 앙파상 칸을 둔다 (반복 판정이 정확해진다)
+    function epFor(to, us) {
+      const ep_p = us ? 1 : 9;
+      return (!((to - 1) & 0x88) && b[to - 1] === ep_p) || (!((to + 1) & 0x88) && b[to + 1] === ep_p);
+    }
+    function load(fen) {
+      b.fill(0);
+      const f = fen.trim().split(/\s+/), rows = f[0].split("/");
+      for (let r = 0; r < 8; r++) {
+        let file = 0;
+        for (const ch of rows[r] || "") {
+          if (ch >= "1" && ch <= "8") { file += +ch; continue; }
+          const t = "pnbrqk".indexOf(ch.toLowerCase()) + 1;
+          if (t > 0 && file < 8) { const sq = (7 - r) * 16 + file; b[sq] = t | (ch === ch.toLowerCase() ? 8 : 0); if (t === 6) king[b[sq] >> 3] = sq; }
+          file++;
+        }
+      }
+      side = f[1] === "b" ? 1 : 0;
+      const c = f[2] || "-"; castle = 0;
+      if (c.includes("K") && b[4] === 6 && b[7] === 4) castle |= 1;
+      if (c.includes("Q") && b[4] === 6 && b[0] === 4) castle |= 2;
+      if (c.includes("k") && b[116] === 14 && b[119] === 12) castle |= 4;
+      if (c.includes("q") && b[116] === 14 && b[112] === 12) castle |= 8;
+      ep = -1;
+      if (f[3] && f[3] !== "-" && /^[a-h][36]$/.test(f[3])) { const s = sqOf(f[3]); if (epFor(side ? s + 16 : s - 16, side ^ 1)) ep = s; }
+      half = +f[4] || 0; full = +f[5] || 1; hp = 0;
+      rehash();
+    }
+    function fen() {
+      let s = "";
+      for (let r = 7; r >= 0; r--) {
+        let e = 0;
+        for (let f = 0; f < 8; f++) {
+          const p = b[r * 16 + f]; if (!p) { e++; continue; }
+          if (e) { s += e; e = 0; }
+          const ch = " pnbrqk"[p & 7]; s += p & 8 ? ch : ch.toUpperCase();
+        }
+        if (e) s += e; if (r) s += "/";
+      }
+      const c = (castle & 1 ? "K" : "") + (castle & 2 ? "Q" : "") + (castle & 4 ? "k" : "") + (castle & 8 ? "q" : "");
+      return `${s} ${side ? "b" : "w"} ${c || "-"} ${ep >= 0 ? name(ep) : "-"} ${half} ${full}`;
+    }
+    function attacked(sq, by) {
+      let s;
+      if (by === 0) {
+        s = sq - 15; if (!(s & 0x88) && b[s] === 1) return true;
+        s = sq - 17; if (!(s & 0x88) && b[s] === 1) return true;
+      } else {
+        s = sq + 15; if (!(s & 0x88) && b[s] === 9) return true;
+        s = sq + 17; if (!(s & 0x88) && b[s] === 9) return true;
+      }
+      const o = by << 3, kn = 2 | o, kg = 6 | o, bi = 3 | o, ro = 4 | o, qu = 5 | o;
+      for (let i = 0; i < 8; i++) { s = sq + N_OFF[i]; if (!(s & 0x88) && b[s] === kn) return true; }
+      for (let i = 0; i < 8; i++) { s = sq + K_OFF[i]; if (!(s & 0x88) && b[s] === kg) return true; }
+      for (let i = 0; i < 4; i++) {
+        const d = B_OFF[i]; s = sq + d;
+        while (!(s & 0x88)) { const p = b[s]; if (p) { if (p === bi || p === qu) return true; break; } s += d; }
+      }
+      for (let i = 0; i < 4; i++) {
+        const d = R_OFF[i]; s = sq + d;
+        while (!(s & 0x88)) { const p = b[s]; if (p) { if (p === ro || p === qu) return true; break; } s += d; }
+      }
+      return false;
+    }
+    // 수 부호: from | to<<7 | 승격<<14 | 표시<<17 (1 잡기, 2 앙파상, 4 캐슬링, 8 두 칸 전진)
+    function gen(list, n, caps) {
+      const us = side, them = us ^ 1;
+      for (let sq = 0; sq < 120; sq++) {
+        if (sq & 0x88) { sq += 7; continue; }
+        const p = b[sq]; if (!p || (p >> 3) !== us) continue;
+        const t = p & 7;
+        if (t === 1) {
+          const dir = us ? -16 : 16, last = us ? 0 : 7;
+          let to = sq + dir;
+          if (!(to & 0x88) && !b[to]) {
+            if ((to >> 4) === last) {
+              list[n++] = sq | to << 7 | 5 << 14;
+              if (!caps) { list[n++] = sq | to << 7 | 4 << 14; list[n++] = sq | to << 7 | 3 << 14; list[n++] = sq | to << 7 | 2 << 14; }
+            } else if (!caps) {
+              list[n++] = sq | to << 7;
+              if ((sq >> 4) === (us ? 6 : 1) && !b[to + dir]) list[n++] = sq | (to + dir) << 7 | 8 << 17;
+            }
+          }
+          for (let k = -1; k <= 1; k += 2) {
+            to = sq + dir + k; if (to & 0x88) continue;
+            const q = b[to];
+            if (q && (q >> 3) === them) {
+              if ((to >> 4) === last) {
+                list[n++] = sq | to << 7 | 5 << 14 | 1 << 17;
+                if (!caps) { list[n++] = sq | to << 7 | 4 << 14 | 1 << 17; list[n++] = sq | to << 7 | 3 << 14 | 1 << 17; list[n++] = sq | to << 7 | 2 << 14 | 1 << 17; }
+              } else list[n++] = sq | to << 7 | 1 << 17;
+            } else if (to === ep && !q) list[n++] = sq | to << 7 | 3 << 17;
+          }
+        } else if (t === 2 || t === 6) {
+          const offs = t === 2 ? N_OFF : K_OFF;
+          for (let i = 0; i < 8; i++) {
+            const to = sq + offs[i]; if (to & 0x88) continue;
+            const q = b[to];
+            if (!q) { if (!caps) list[n++] = sq | to << 7; } else if ((q >> 3) === them) list[n++] = sq | to << 7 | 1 << 17;
+          }
+        } else {
+          const offs = t === 3 ? B_OFF : t === 4 ? R_OFF : K_OFF, nd = t === 5 ? 8 : 4;
+          for (let i = 0; i < nd; i++) {
+            const d = offs[i]; let to = sq + d;
+            while (!(to & 0x88)) {
+              const q = b[to];
+              if (!q) { if (!caps) list[n++] = sq | to << 7; }
+              else { if ((q >> 3) === them) list[n++] = sq | to << 7 | 1 << 17; break; }
+              to += d;
+            }
+          }
+        }
+      }
+      if (!caps) {
+        if (us === 0) {
+          if ((castle & 1) && !b[5] && !b[6] && !attacked(4, 1) && !attacked(5, 1) && !attacked(6, 1)) list[n++] = 4 | 6 << 7 | 4 << 17;
+          if ((castle & 2) && !b[3] && !b[2] && !b[1] && !attacked(4, 1) && !attacked(3, 1) && !attacked(2, 1)) list[n++] = 4 | 2 << 7 | 4 << 17;
+        } else {
+          if ((castle & 4) && !b[117] && !b[118] && !attacked(116, 0) && !attacked(117, 0) && !attacked(118, 0)) list[n++] = 116 | 118 << 7 | 4 << 17;
+          if ((castle & 8) && !b[115] && !b[114] && !b[113] && !attacked(116, 0) && !attacked(115, 0) && !attacked(114, 0)) list[n++] = 116 | 114 << 7 | 4 << 17;
+        }
+      }
+      return n;
+    }
+    function make(m) {
+      const from = m & 127, to = (m >> 7) & 127, pr = (m >> 14) & 7, fl = m >> 17, us = side, p = b[from];
+      uMove[hp] = m; uCas[hp] = castle; uEp[hp] = ep; uHalf[hp] = half; uLo[hp] = hlo; uHi[hp] = hhi;
+      const capSq = fl & 2 ? (us ? to + 16 : to - 16) : to, cap = b[capSq];
+      uCap[hp] = cap; hp++;
+      let lo = hlo ^ ZCL[castle], hi = hhi ^ ZCH[castle];
+      if (ep >= 0) { lo ^= ZEL[ep & 7]; hi ^= ZEH[ep & 7]; }
+      if (cap) { b[capSq] = 0; lo ^= ZL[cap << 7 | capSq]; hi ^= ZH[cap << 7 | capSq]; }
+      const np = pr ? pr | us << 3 : p;
+      b[from] = 0; b[to] = np;
+      lo ^= ZL[p << 7 | from] ^ ZL[np << 7 | to]; hi ^= ZH[p << 7 | from] ^ ZH[np << 7 | to];
+      if ((p & 7) === 6) {
+        king[us] = to;
+        if (fl & 4) {
+          const rf = to > from ? from + 3 : from - 4, rt = to > from ? from + 1 : from - 1, rp = b[rf];
+          b[rf] = 0; b[rt] = rp; lo ^= ZL[rp << 7 | rf] ^ ZL[rp << 7 | rt]; hi ^= ZH[rp << 7 | rf] ^ ZH[rp << 7 | rt];
+        }
+      }
+      castle &= CM[from] & CM[to];
+      ep = -1;
+      if ((fl & 8) && epFor(to, us)) ep = (from + to) >> 1;
+      half = cap || (p & 7) === 1 ? 0 : half + 1;
+      if (us) full++;
+      lo ^= ZCL[castle] ^ ZSL; hi ^= ZCH[castle] ^ ZSH;
+      if (ep >= 0) { lo ^= ZEL[ep & 7]; hi ^= ZEH[ep & 7]; }
+      hlo = lo; hhi = hi; side = us ^ 1;
+      if (attacked(king[us], side)) { unmake(); return false; }
+      return true;
+    }
+    function unmake() {
+      const m = uMove[--hp];
+      side ^= 1; castle = uCas[hp]; ep = uEp[hp]; half = uHalf[hp]; hlo = uLo[hp]; hhi = uHi[hp];
+      if (!m) return;   // 널 무브
+      const us = side, from = m & 127, to = (m >> 7) & 127, pr = (m >> 14) & 7, fl = m >> 17;
+      if (us) full--;
+      const np = b[to], p = pr ? 1 | us << 3 : np;
+      b[from] = p;
+      if (fl & 2) { b[to] = 0; b[us ? to + 16 : to - 16] = uCap[hp]; } else b[to] = uCap[hp];
+      if ((p & 7) === 6) {
+        king[us] = from;
+        if (fl & 4) { if (to > from) { b[from + 3] = b[from + 1]; b[from + 1] = 0; } else { b[from - 4] = b[from - 1]; b[from - 1] = 0; } }
+      }
+    }
+    function makeNull() {
+      uMove[hp] = 0; uCas[hp] = castle; uEp[hp] = ep; uHalf[hp] = half; uLo[hp] = hlo; uHi[hp] = hhi; hp++;
+      if (ep >= 0) { hlo ^= ZEL[ep & 7]; hhi ^= ZEH[ep & 7]; ep = -1; }
+      hlo ^= ZSL; hhi ^= ZSH; side ^= 1; half = 0;
+    }
+    function isRep() {
+      for (let i = hp - 2, lim = Math.max(0, hp - half); i >= lim; i -= 2) if (uLo[i] === hlo && uHi[i] === hhi) return true;
+      return false;
+    }
+    const inCheck = () => attacked(king[side], side ^ 1);
+    const tmp = new Int32Array(256);
+    function legalMoves() {
+      const n = gen(tmp, 0, false), out = [];
+      for (let i = 0; i < n; i++) { const m = tmp[i]; if (make(m)) { unmake(); out.push(m); } }
+      return out;
+    }
+    const uci = m => name(m & 127) + name((m >> 7) & 127) + ((m >> 14) & 7 ? " pnbrqk"[(m >> 14) & 7] : "");
+    function fromUci(s) { s = String(s || "").toLowerCase(); return legalMoves().find(m => uci(m) === s) || 0; }
+    const MAXPLY = 64, ML = [], SCR = [];
+    for (let i = 0; i < MAXPLY + 2; i++) { ML.push(new Int32Array(256)); SCR.push(new Int32Array(256)); }
+    function perft(d, ply = 0) {
+      if (!d) return 1;
+      const L = ML[ply], n = gen(L, 0, false); let c = 0;
+      for (let i = 0; i < n; i++) if (make(L[i])) { c += d === 1 ? 1 : perft(d - 1, ply + 1); unmake(); }
+      return c;
+    }
+
+    // ---- 평가: 기물 값 + 칸 점수(중반/종반 섞기) + 폰 구조 + 마무리 몰이 ----
+    const T = {
+      1: [0,0,0,0,0,0,0,0, 50,50,50,50,50,50,50,50, 10,10,20,30,30,20,10,10, 5,5,10,25,25,10,5,5, 0,0,0,20,20,0,0,0, 5,-5,-10,0,0,-10,-5,5, 5,10,10,-20,-20,10,10,5, 0,0,0,0,0,0,0,0],
+      2: [-50,-40,-30,-30,-30,-30,-40,-50, -40,-20,0,0,0,0,-20,-40, -30,0,10,15,15,10,0,-30, -30,5,15,20,20,15,5,-30, -30,0,15,20,20,15,0,-30, -30,5,10,15,15,10,5,-30, -40,-20,0,5,5,0,-20,-40, -50,-40,-30,-30,-30,-30,-40,-50],
+      3: [-20,-10,-10,-10,-10,-10,-10,-20, -10,0,0,0,0,0,0,-10, -10,0,5,10,10,5,0,-10, -10,5,5,10,10,5,5,-10, -10,0,10,10,10,10,0,-10, -10,10,10,10,10,10,10,-10, -10,5,0,0,0,0,5,-10, -20,-10,-10,-10,-10,-10,-10,-20],
+      4: [0,0,0,0,0,0,0,0, 5,10,10,10,10,10,10,5, -5,0,0,0,0,0,0,-5, -5,0,0,0,0,0,0,-5, -5,0,0,0,0,0,0,-5, -5,0,0,0,0,0,0,-5, -5,0,0,0,0,0,0,-5, 0,0,0,5,5,0,0,0],
+      5: [-20,-10,-10,-5,-5,-10,-10,-20, -10,0,0,0,0,0,0,-10, -10,0,5,5,5,5,0,-10, -5,0,5,5,5,5,0,-5, 0,0,5,5,5,5,0,-5, -10,5,5,5,5,5,0,-10, -10,0,5,0,0,0,0,-10, -20,-10,-10,-5,-5,-10,-10,-20],
+      6: [-30,-40,-40,-50,-50,-40,-40,-30, -30,-40,-40,-50,-50,-40,-40,-30, -30,-40,-40,-50,-50,-40,-40,-30, -30,-40,-40,-50,-50,-40,-40,-30, -20,-30,-30,-40,-40,-30,-30,-20, -10,-20,-20,-20,-20,-20,-20,-10, 20,20,0,0,0,0,20,20, 20,30,10,0,0,10,30,20],
+      7: [-50,-40,-30,-20,-20,-30,-40,-50, -30,-20,-10,0,0,-10,-20,-30, -30,-10,20,30,30,20,-10,-30, -30,-10,30,40,40,30,-10,-30, -30,-10,30,40,40,30,-10,-30, -30,-10,20,30,30,20,-10,-30, -30,-30,0,0,0,0,-30,-30, -50,-30,-30,-30,-30,-30,-30,-50],
+    };
+    const MGV = [0, 100, 320, 330, 500, 900, 0], EGV = [0, 120, 300, 320, 520, 940, 0], PH = [0, 0, 1, 1, 2, 4, 0];
+    const PMG = new Int16Array(2048), PEG = new Int16Array(2048);
+    for (let p = 1; p <= 14; p++) {
+      const t = p & 7; if (!t || t > 6) continue;
+      for (let sq = 0; sq < 120; sq++) {
+        if (sq & 0x88) { sq += 7; continue; }
+        const r = sq >> 4, f = sq & 7, i = p & 8 ? r * 8 + f : (7 - r) * 8 + f;
+        PMG[p << 7 | sq] = MGV[t] + T[t][i];
+        PEG[p << 7 | sq] = EGV[t] + (t === 6 ? T[7][i] : t === 1 ? T[1][i] >> 1 : T[t][i]);
+      }
+    }
+    const PASS_MG = [0, 5, 10, 15, 25, 40, 60, 0], PASS_EG = [0, 10, 15, 25, 45, 75, 120, 0];
+    const wpc = new Int8Array(8), bpc = new Int8Array(8), wmin = new Int8Array(8), bmax = new Int8Array(8), pl = new Int16Array(32), rl = new Int16Array(16);
+    function evaluate() {
+      let mg = 0, eg = 0, phase = 0, np = 0, nr = 0, wb = 0, bb = 0;
+      wpc.fill(0); bpc.fill(0); wmin.fill(8); bmax.fill(-1);
+      for (let sq = 0; sq < 120; sq++) {
+        if (sq & 0x88) { sq += 7; continue; }
+        const p = b[sq]; if (!p) continue;
+        const i = p << 7 | sq, t = p & 7;
+        if (p & 8) { mg -= PMG[i]; eg -= PEG[i]; } else { mg += PMG[i]; eg += PEG[i]; }
+        phase += PH[t];
+        if (t === 1) {
+          const f = sq & 7, r = sq >> 4;
+          if (p & 8) { bpc[f]++; if (r > bmax[f]) bmax[f] = r; } else { wpc[f]++; if (r < wmin[f]) wmin[f] = r; }
+          if (np < 32) pl[np++] = sq;
+        } else if (t === 4) { if (nr < 16) rl[nr++] = sq; }
+        else if (t === 3) { if (p & 8) bb++; else wb++; }
+      }
+      for (let k = 0; k < np; k++) {
+        const sq = pl[k], p = b[sq], f = sq & 7, r = sq >> 4;
+        if (p === 1) {
+          let passed = true;
+          for (let ff = f - 1; ff <= f + 1; ff++) if (ff >= 0 && ff < 8 && bmax[ff] > r) { passed = false; break; }
+          if (passed) { mg += PASS_MG[r]; eg += PASS_EG[r]; }
+          if (wpc[f] > 1) { mg -= 8; eg -= 14; }
+          if ((f === 0 || !wpc[f - 1]) && (f === 7 || !wpc[f + 1])) { mg -= 10; eg -= 10; }
+        } else {
+          let passed = true;
+          for (let ff = f - 1; ff <= f + 1; ff++) if (ff >= 0 && ff < 8 && wmin[ff] < r) { passed = false; break; }
+          if (passed) { mg -= PASS_MG[7 - r]; eg -= PASS_EG[7 - r]; }
+          if (bpc[f] > 1) { mg += 8; eg += 14; }
+          if ((f === 0 || !bpc[f - 1]) && (f === 7 || !bpc[f + 1])) { mg += 10; eg += 10; }
+        }
+      }
+      for (let k = 0; k < nr; k++) {
+        const sq = rl[k], f = sq & 7, w = !(b[sq] & 8), own = w ? wpc[f] : bpc[f], opp = w ? bpc[f] : wpc[f];
+        const bonus = !own ? (!opp ? 20 : 10) : 0;
+        if (w) { mg += bonus; eg += bonus >> 1; } else { mg -= bonus; eg -= bonus >> 1; }
+      }
+      if (wb >= 2) { mg += 30; eg += 40; }
+      if (bb >= 2) { mg -= 30; eg -= 40; }
+      if (phase > 24) phase = 24;
+      let s = (mg * phase + eg * (24 - phase)) / 24 | 0;
+      // 종반 마무리: 이기는 쪽은 상대 킹을 구석으로 몰고 자기 킹을 붙인다
+      if (phase <= 8 && Math.abs(s) > 250) {
+        const win = s > 0 ? 0 : 1, lk = king[win ^ 1], wk = king[win];
+        const lf = lk & 7, lr = lk >> 4, cd = Math.max(3 - lf, lf - 4) + Math.max(3 - lr, lr - 4);
+        const dist = Math.abs(lf - (wk & 7)) + Math.abs(lr - (wk >> 4));
+        const mop = cd * 12 + (14 - dist) * 5;
+        s += win ? -mop : mop;
+      }
+      return (side ? -s : s) + 10;
+    }
+    function nonPawn() {
+      for (let sq = 0; sq < 120; sq++) { if (sq & 0x88) { sq += 7; continue; } const p = b[sq]; if (p && (p >> 3) === side && (p & 7) > 1 && (p & 7) < 6) return true; }
+      return false;
+    }
+
+    // ---- 탐색: 알파베타 + 치환표 + 무소음 탐색 + 킬러/히스토리 + 널무브 + LMR ----
+    const INF = 32000, MATE = 30000, TSIZE = 1 << 19, TMASK = TSIZE - 1;
+    let tKey = null, tMove, tScore, tDepth, tFlag;
+    function ttInit() { if (tKey) return; tKey = new Int32Array(TSIZE); tMove = new Int32Array(TSIZE); tScore = new Int16Array(TSIZE); tDepth = new Int8Array(TSIZE); tFlag = new Int8Array(TSIZE); }
+    const K1 = new Int32Array(MAXPLY + 2), K2 = new Int32Array(MAXPLY + 2), HIST = new Int32Array(2048);
+    let nodes = 0, deadline = 0;
+    const STOP = { stop: true };
+    function scoreMoves(L, SC, n, ttm, ply) {
+      for (let i = 0; i < n; i++) {
+        const m = L[i], fl = m >> 17, pr = (m >> 14) & 7;
+        let s;
+        if (m === ttm) s = 2000000;
+        else if (fl & 1) { const v = fl & 2 ? 1 : b[(m >> 7) & 127] & 7; s = 1000000 + v * 100 - (b[m & 127] & 7) + pr * 10; }
+        else if (pr) s = 900000 + pr;
+        else if (m === K1[ply]) s = 800000;
+        else if (m === K2[ply]) s = 790000;
+        else s = HIST[b[m & 127] << 7 | (m >> 7) & 127];
+        SC[i] = s;
+      }
+    }
+    function pick(L, SC, i, n) {
+      let bi = i, bs = SC[i];
+      for (let j = i + 1; j < n; j++) if (SC[j] > bs) { bs = SC[j]; bi = j; }
+      if (bi !== i) { const m = L[i], s = SC[i]; L[i] = L[bi]; SC[i] = SC[bi]; L[bi] = m; SC[bi] = s; }
+    }
+    function qs(alpha, beta, ply) {
+      if ((++nodes & 1023) === 0 && deadline && Date.now() > deadline) throw STOP;
+      const stand = evaluate();
+      if (stand >= beta) return stand;
+      if (stand > alpha) alpha = stand;
+      if (ply >= MAXPLY) return stand;
+      const L = ML[ply], SC = SCR[ply], n = gen(L, 0, true);
+      scoreMoves(L, SC, n, 0, ply);
+      for (let i = 0; i < n; i++) {
+        pick(L, SC, i, n); const m = L[i];
+        if (!((m >> 14) & 7)) { const fl = m >> 17, v = fl & 2 ? 100 : VAL[b[(m >> 7) & 127] & 7]; if (stand + v + 200 < alpha) continue; }
+        if (!make(m)) continue;
+        const s = -qs(-beta, -alpha, ply + 1); unmake();
+        if (s >= beta) return s;
+        if (s > alpha) alpha = s;
+      }
+      return alpha;
+    }
+    function search(depth, alpha, beta, ply, nullOk) {
+      if ((++nodes & 1023) === 0 && deadline && Date.now() > deadline) throw STOP;
+      if (ply) {
+        if (half >= 100 || isRep()) return 0;
+        if (alpha < -MATE + ply) alpha = -MATE + ply;
+        if (beta > MATE - ply - 1) beta = MATE - ply - 1;
+        if (alpha >= beta) return alpha;
+      }
+      const chk = attacked(king[side], side ^ 1);
+      if (chk) depth++;
+      if (depth <= 0) return qs(alpha, beta, ply);
+      if (ply >= MAXPLY - 1) return evaluate();
+      const idx = hlo & TMASK; let ttm = 0;
+      if (tKey[idx] === hhi && tFlag[idx]) {
+        ttm = tMove[idx];
+        if (ply && tDepth[idx] >= depth) {
+          let s = tScore[idx]; if (s > MATE - 500) s -= ply; else if (s < -MATE + 500) s += ply;
+          const f = tFlag[idx];
+          if (f === 1 || (f === 2 && s >= beta) || (f === 3 && s <= alpha)) return s;
+        }
+      }
+      const pvNode = beta - alpha > 1;
+      if (nullOk && !pvNode && !chk && depth >= 3 && nonPawn() && evaluate() >= beta) {
+        makeNull(); const s = -search(depth - 3, -beta, -beta + 1, ply + 1, false); unmake();
+        if (s >= beta) return s > MATE - 500 ? beta : s;
+      }
+      const L = ML[ply], SC = SCR[ply], n = gen(L, 0, false);
+      scoreMoves(L, SC, n, ttm, ply);
+      let best = -INF, bestM = 0, legal = 0;
+      const a0 = alpha;
+      for (let i = 0; i < n; i++) {
+        pick(L, SC, i, n); const m = L[i];
+        if (!make(m)) continue;
+        legal++;
+        const quiet = !((m >> 17) & 1) && !((m >> 14) & 7);
+        let s;
+        if (legal === 1) s = -search(depth - 1, -beta, -alpha, ply + 1, true);
+        else {
+          let R = 0;
+          if (depth >= 3 && legal > 3 && quiet && !chk && m !== K1[ply] && m !== K2[ply] && !attacked(king[side], side ^ 1)) R = legal > 8 && depth >= 5 ? 2 : 1;
+          s = -search(depth - 1 - R, -alpha - 1, -alpha, ply + 1, true);
+          if (s > alpha && (R || s < beta)) s = -search(depth - 1, -beta, -alpha, ply + 1, true);
+        }
+        unmake();
+        if (s > best) {
+          best = s; bestM = m;
+          if (s > alpha) {
+            alpha = s;
+            if (s >= beta) {
+              if (quiet) {
+                if (K1[ply] !== m) { K2[ply] = K1[ply]; K1[ply] = m; }
+                const hi = b[m & 127] << 7 | (m >> 7) & 127; HIST[hi] += depth * depth;
+                if (HIST[hi] > 500000) for (let k = 0; k < 2048; k++) HIST[k] >>= 1;
+              }
+              break;
+            }
+          }
+        }
+      }
+      if (!legal) return chk ? -MATE + ply : 0;
+      let st = best; if (st > MATE - 500) st += ply; else if (st < -MATE + 500) st -= ply;
+      tKey[idx] = hhi; tMove[idx] = bestM; tScore[idx] = st; tDepth[idx] = depth; tFlag[idx] = best >= beta ? 2 : best > a0 ? 1 : 3;
+      return best;
+    }
+    // level 0 인턴: 1~2수 + 큰 잡음 + 가끔 엉뚱한 수, 1 책임: 3수 + 무소음 탐색, 2 팹장: 시간 제한 반복 심화
+    function think(o) {
+      o = o || {};
+      ttInit();
+      const lv = o.level | 0, t0 = Date.now(), root = legalMoves(), rootHp = hp;
+      nodes = 0; K1.fill(0); K2.fill(0); HIST.fill(0);
+      const out = (m, s, d) => ({ move: m ? uci(m) : null, score: s | 0, depth: d, nodes, ms: Date.now() - t0 });
+      if (!root.length) return out(0, 0, 0);
+      if (root.length === 1) return out(root[0], 0, 0);
+      if (lv < 2) {
+        if (lv === 0 && Math.random() < 0.1) return out(root[Math.random() * root.length | 0], 0, 0);
+        const depth = lv === 0 ? (Math.random() < 0.35 ? 2 : 1) : 3, noise = lv === 0 ? 120 : 14;
+        let best = root[0], bestS = -INF, raw = 0;
+        deadline = t0 + 6000;
+        try {
+          for (const m of root) {
+            make(m); const s = -search(depth - 1, -INF, INF, 1, true); unmake();
+            const ns = Math.abs(s) > MATE - 500 ? s : s + (Math.random() + Math.random() - 1) * noise;
+            if (ns > bestS) { bestS = ns; best = m; raw = s; }
+          }
+        } catch (e) { if (e !== STOP) throw e; while (hp > rootHp) unmake(); }
+        deadline = 0;
+        return out(best, raw, depth);
+      }
+      const soft = o.ms || 1500, hard = soft * 1.6, maxD = o.depth || 40;
+      let order = root.slice(), best = root[0], bestS = 0, done = 0;
+      // 첫 수는 잡는 수부터 훑는다
+      order.sort((a, c) => ((c >> 17) & 1) - ((a >> 17) & 1));
+      for (let d = 1; d <= maxD; d++) {
+        deadline = d > 1 ? t0 + hard : 0;
+        let alpha = -INF, itB = 0, itS = -INF;
+        try {
+          for (let i = 0; i < order.length; i++) {
+            const m = order[i]; make(m);
+            let s;
+            if (i === 0) s = -search(d - 1, -INF, -alpha, 1, true);
+            else { s = -search(d - 1, -alpha - 1, -alpha, 1, true); if (s > alpha) s = -search(d - 1, -INF, -alpha, 1, true); }
+            unmake();
+            if (s > alpha) { alpha = s; itB = m; itS = s; }
+          }
+        } catch (e) {
+          if (e !== STOP) throw e;
+          while (hp > rootHp) unmake();
+          if (itB) { best = itB; bestS = itS; }
+          break;
+        }
+        best = itB || best; bestS = itS; done = d;
+        order = [best].concat(order.filter(x => x !== best));
+        if (Math.abs(bestS) > MATE - 200) break;
+        if (Date.now() - t0 > soft * 0.55) break;
+      }
+      deadline = 0;
+      return out(best, bestS, done);
+    }
+    return {
+      load, fen, legalMoves, make, unmake, uci, fromUci, perft, think, inCheck, evaluate, name,
+      board: b, key: () => hlo + ":" + hhi,
+      get side() { return side; }, get half() { return half; }, get full() { return full; }, get king() { return king; },
+    };
+  }
+
+  // ================= 화면 =================
+  const W = 480, H = 960;
+  const cv = document.getElementById("c"), ctx = cv.getContext("2d");
+  let S = 1, OX = 0, OY = 0, DPR = 1, EX0 = 0, EX1 = W, EY0 = 0, EY1 = H, bgCache = null, boardCache = null;
+  const sprites = new Map();
+  function fit() {
+    const vv = window.visualViewport, w = vv ? vv.width : innerWidth, h = vv ? vv.height : innerHeight;
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    cv.width = Math.round(w * DPR); cv.height = Math.round(h * DPR);
+    S = Math.min(w / W, h / H); OX = (w - W * S) / 2; OY = (h - H * S) / 2;
+    EX0 = -OX / S; EX1 = W + OX / S; EY0 = -OY / S; EY1 = H + OY / S;
+    bgCache = null; boardCache = null; sprites.clear();
+  }
+  addEventListener("resize", fit);
+  if (window.visualViewport) visualViewport.addEventListener("resize", fit);
+  fit();
+
+  const rand = (a, b) => a + Math.random() * (b - a);
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const easeOut = t => 1 - Math.pow(1 - t, 3);
+  const easeInOut = t => t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  const store = {
+    get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+    set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} },
+  };
+  const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+  const FONT = { kr: css("--kr"), num: css("--num"), ui: css("--ui") };
+
+  // ================= 소리 =================
+  let actx = null, master = null, noiseBuf = null, sndOn = true, guardAT = -1, guardWall = 0;
+  function audio() {
+    if (actx) return actx;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return null;
+      actx = new AC(); master = actx.createGain(); master.gain.value = sndOn ? 0.85 : 0; master.connect(actx.destination);
+      noiseBuf = actx.createBuffer(1, actx.sampleRate, actx.sampleRate);
+      const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    } catch (e) { actx = null; }
+    return actx;
+  }
+  // 소리 지킴이: 휴대폰이 소리를 재우거나 얼려 두면 손이 닿을 때마다 깨운다
+  function wakeAudio() {
+    try { if (navigator.audioSession && navigator.audioSession.type !== "playback") navigator.audioSession.type = "playback"; } catch (e) {}
+    if (!actx) return;
+    try {
+      const t = performance.now();
+      if (actx.state === "running" && guardAT >= 0 && t - guardWall > 1500 && actx.currentTime === guardAT) {
+        try { actx.close(); } catch (e) {}
+        actx = null; audio(); if (!actx) return;
+      }
+      if (actx.state !== "running") actx.resume();
+      const b = actx.createBuffer(1, 1, 22050), src = actx.createBufferSource();
+      src.buffer = b; src.connect(actx.destination); src.start(0);
+      guardAT = actx.currentTime; guardWall = t;
+    } catch (e) {}
+  }
+  ["pointerdown", "pointerup", "touchend", "click", "keydown"].forEach(ev => addEventListener(ev, wakeAudio, { capture: true, passive: true }));
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) wakeAudio(); });
+  addEventListener("pageshow", wakeAudio);
+
+  function tone(f, dur, type = "sine", vol = 0.1, to = 0, delay = 0) {
+    const a = audio(); if (!a) return;
+    const t0 = a.currentTime + delay, o = a.createOscillator(), g = a.createGain();
+    o.type = type; o.frequency.setValueAtTime(f, t0); if (to) o.frequency.exponentialRampToValueAtTime(to, t0 + dur);
+    g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(vol, t0 + 0.005); g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    o.connect(g).connect(master); o.start(t0); o.stop(t0 + dur + 0.05);
+  }
+  function noise(dur, vol, type = "highpass", freq = 2000, delay = 0, to = 0) {
+    const a = audio(); if (!a) return;
+    const t0 = a.currentTime + delay, src = a.createBufferSource(), f = a.createBiquadFilter(), g = a.createGain();
+    src.buffer = noiseBuf; src.loop = true; f.type = type; f.frequency.setValueAtTime(freq, t0); if (to) f.frequency.exponentialRampToValueAtTime(to, t0 + dur);
+    g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(vol, t0 + 0.004); g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    src.connect(f).connect(g).connect(master); src.start(t0, Math.random() * 0.5); src.stop(t0 + dur + 0.05);
+  }
+  const semi = s => 523.25 * Math.pow(2, s / 12);
+  const sfx = {
+    select() { tone(1250, 0.04, "sine", 0.06, 900); noise(0.02, 0.05, "highpass", 6000); },
+    move() { noise(0.035, 0.2, "bandpass", 3400); tone(820, 0.05, "triangle", 0.16, 420); tone(200, 0.06, "sine", 0.1, 120); },
+    capture() { noise(0.14, 0.26, "lowpass", 2600, 0, 300); tone(150, 0.16, "triangle", 0.24, 60); noise(0.04, 0.16, "bandpass", 4200, 0.01); },
+    check() { tone(988, 0.11, "square", 0.05); tone(1319, 0.16, "square", 0.05, 0, 0.12); },
+    mate() { [0, 4, 7, 12, 16].forEach((s, i) => tone(semi(s - 5), 0.9, "triangle", 0.08, 0, i * 0.07)); tone(semi(-17), 1.2, "sine", 0.12, 0, 0); },
+    lose() { [7, 3, 0, -5].forEach((s, i) => tone(semi(s - 5), 0.5, "triangle", 0.07, 0, i * 0.14)); },
+    draw() { [0, 7, 0].forEach((s, i) => tone(semi(s - 5), 0.45, "sine", 0.08, 0, i * 0.13)); },
+    promote() { [0, 4, 7, 12].forEach((s, i) => tone(semi(s + 7), 0.22, "triangle", 0.06, 0, i * 0.05)); },
+    castle() { noise(0.03, 0.16, "bandpass", 3000); tone(700, 0.05, "triangle", 0.12, 400, 0.07); noise(0.03, 0.14, "bandpass", 3600, 0.07); },
+    start() { tone(392, 0.1, "square", 0.04); tone(784, 0.16, "square", 0.04, 0, 0.09); },
+    undo() { tone(660, 0.08, "sine", 0.07, 440); },
+    bad() { tone(160, 0.12, "sawtooth", 0.05, 110); },
+  };
+  const vib = ms => { try { if (navigator.vibrate) navigator.vibrate(ms); } catch (e) {} };
+  const sndBtn = document.getElementById("snd");
+  sndBtn.addEventListener("pointerdown", e => e.stopPropagation());
+  sndBtn.addEventListener("click", e => {
+    e.stopPropagation(); sndOn = !sndOn; sndBtn.textContent = sndOn ? "소리 켬" : "소리 끔"; sndBtn.blur();
+    if (audio()) master.gain.value = sndOn ? 0.85 : 0;
+  });
+
+  // ================= 말 그림 (칩 위계) =================
+  const KNAME = ["", "트랜지스터", "본딩 헤드", "노광기", "DRAM", "GPU", "CPU"];
+  const CNAME = ["", "폰", "나이트", "비숍", "룩", "퀸", "킹"];
+  const SYM = ["", "♟", "♞", "♝", "♜", "♛", "♚"];
+  const PAL = [
+    { // 은빛 실리콘
+      body: ["#ffffff", "#e6ecf0", "#a9b5be", "#e2e8ec"], line: "#18242c", metal: ["#ffffff", "#8d9aa4"],
+      gold: ["#fff6d2", "#e7c56a", "#b38b2c"], chip: ["#3a454d", "#1c2328"], glow: "#4fe0ff", die: "#0f2230", detail: "rgba(24,36,44,.55)",
+      lid: ["#fffaf0", "#f1dfa6", "#c9a85a"], cap: ["#ffffff", "#c4ccd3"],
+    },
+    { // 금빛 회로
+      body: ["#5a6066", "#34393e", "#16191c", "#2d3237"], line: "#e0aa3c", metal: ["#ffe6a0", "#a87a22"],
+      gold: ["#ffe7a0", "#f0b83a", "#94650f"], chip: ["#15181b", "#050607"], glow: "#ffb547", die: "#1c1205", detail: "rgba(240,184,58,.75)",
+      lid: ["#ffe9a8", "#e8ac2c", "#8a5c0c"], cap: ["#4a5056", "#1b1e21"],
+    },
+  ];
+  function drawArt(g, t, c) {
+    const P = PAL[c], LW = 3.4;
+    const hg = (x0, x1, st) => { const gr = g.createLinearGradient(x0, 0, x1, 0); st.forEach((s, i) => gr.addColorStop(i / (st.length - 1), s)); return gr; };
+    const vg = (y0, y1, st) => { const gr = g.createLinearGradient(0, y0, 0, y1); st.forEach((s, i) => gr.addColorStop(i / (st.length - 1), s)); return gr; };
+    const dg = (x0, y0, x1, y1, st) => { const gr = g.createLinearGradient(x0, y0, x1, y1); st.forEach((s, i) => gr.addColorStop(i / (st.length - 1), s)); return gr; };
+    const rr = (x, y, w, h, r) => { g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r); g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath(); };
+    const part = (path, fill, lw = LW) => { g.beginPath(); path(); g.fillStyle = fill; g.fill(); g.lineWidth = lw; g.strokeStyle = P.line; g.stroke(); };
+    const glowDot = (x, y, r) => {
+      const gr = g.createRadialGradient(x, y, 0, x, y, r * 2.6); gr.addColorStop(0, P.glow); gr.addColorStop(0.35, P.glow + "aa"); gr.addColorStop(1, P.glow + "00");
+      g.fillStyle = gr; g.beginPath(); g.arc(x, y, r * 2.6, 0, 7); g.fill();
+      g.fillStyle = "#fff"; g.beginPath(); g.arc(x, y, r * 0.55, 0, 7); g.fill();
+    };
+    g.lineJoin = "round"; g.lineCap = "round";
+    // 바닥 그림자
+    g.fillStyle = "rgba(0,0,0,.32)"; g.beginPath(); g.ellipse(50, 92, 32, 5.5, 0, 0, 7); g.fill();
+
+    if (t === 1) { // 트랜지스터 (TO-92): 다리 셋 + D자 몸통
+      [[41, 35], [50, 50], [59, 65]].forEach(([x0, x1]) => {
+        g.beginPath(); g.moveTo(x0, 60); g.lineTo(x0 + (x1 - x0) * 0.2, 74); g.lineTo(x1, 90);
+        g.strokeStyle = P.line; g.lineWidth = 8.5; g.stroke(); g.strokeStyle = hg(x1 - 3, x1 + 3, P.metal); g.lineWidth = 4.2; g.stroke();
+      });
+      part(() => { g.moveTo(29, 66); g.lineTo(29, 46); g.arc(50, 46, 21, Math.PI, 0); g.lineTo(71, 66); g.closePath(); }, hg(29, 71, P.body));
+      g.fillStyle = P.detail; g.fillRect(37, 47, 26, 3.2); g.fillRect(37, 53.5, 17, 3.2);
+      g.fillStyle = c ? "rgba(240,184,58,.35)" : "rgba(24,36,44,.18)"; g.fillRect(31.5, 60, 37, 4);
+      glowDot(50, 36.5, 3.2);
+    } else if (t === 2) { // 와이어 본딩 헤드: 기둥 + 팔(혼) + 캐필러리 + L자 금선
+      part(() => rr(28, 82, 26, 9, 2), hg(28, 54, P.body));
+      g.fillStyle = hg(36, 50, P.gold); g.fillRect(38, 84, 9, 3.5);
+      part(() => rr(58, 28, 24, 58, 4), hg(58, 82, P.body));
+      part(() => rr(52, 81, 38, 11, 3), hg(52, 90, P.body));
+      part(() => { g.moveTo(85, 13); g.lineTo(85, 39); g.lineTo(25, 38); g.arc(25, 30, 8, Math.PI / 2, Math.PI * 1.5); g.closePath(); }, vg(13, 39, [P.body[0], P.body[1], P.body[2]]));
+      g.strokeStyle = P.detail; g.lineWidth = 2.2; g.beginPath(); g.moveTo(44, 21); g.lineTo(44, 37); g.moveTo(50, 20); g.lineTo(50, 37); g.stroke();
+      glowDot(70, 52, 2.6);
+      part(() => { g.moveTo(17, 34); g.lineTo(32, 34); g.lineTo(26.5, 62); g.lineTo(22.5, 62); g.closePath(); }, hg(17, 32, P.cap));
+      // 금선: 캐필러리 끝에서 내려와 꺾여 패드로 (나이트의 L)
+      g.beginPath(); g.moveTo(24.5, 63); g.lineTo(24.5, 72); g.arcTo(24.5, 78, 31, 78, 6); g.lineTo(43, 78);
+      g.strokeStyle = P.line; g.lineWidth = 7; g.stroke();
+      g.strokeStyle = "#ffd24a"; g.lineWidth = 3.4; g.stroke();
+      g.strokeStyle = "rgba(255,250,220,.8)"; g.lineWidth = 1.1; g.stroke();
+      part(() => g.arc(43.5, 78, 4.4, 0, 7), dg(40, 74, 47, 82, P.gold), 2.2);
+    } else if (t === 3) { // 노광기: 지붕 하우징(대각 슬릿) + 렌즈 기둥 + 대각 빔 + 웨이퍼
+      const wg = g.createLinearGradient(20, 0, 80, 0);
+      if (c) { wg.addColorStop(0, "#3b2a10"); wg.addColorStop(0.5, "#6b4a12"); wg.addColorStop(1, "#2a1d0a"); }
+      else { wg.addColorStop(0, "#9fe6ff"); wg.addColorStop(0.35, "#d2c2ff"); wg.addColorStop(0.7, "#ffe2b0"); wg.addColorStop(1, "#a8f5da"); }
+      part(() => g.ellipse(50, 86, 31, 6.5, 0, 0, 7), wg);
+      g.save(); g.globalCompositeOperation = "lighter";
+      const bg = g.createLinearGradient(50, 66, 68, 86); bg.addColorStop(0, P.glow + "ff"); bg.addColorStop(1, P.glow + "33");
+      g.fillStyle = bg; g.beginPath(); g.moveTo(46.5, 66); g.lineTo(53.5, 66); g.lineTo(74, 86); g.lineTo(62, 87); g.closePath(); g.fill();
+      g.strokeStyle = "rgba(255,255,255,.9)"; g.lineWidth = 1.4; g.beginPath(); g.moveTo(50, 66); g.lineTo(68, 86); g.stroke();
+      g.restore();
+      glowDot(68, 86, 2.4);
+      part(() => { g.moveTo(37, 57); g.lineTo(63, 57); g.lineTo(56, 68); g.lineTo(44, 68); g.closePath(); }, hg(37, 63, P.body));
+      part(() => rr(34, 30, 32, 29, 2), hg(34, 66, P.body));
+      g.strokeStyle = P.detail; g.lineWidth = 2.4; g.beginPath(); g.moveTo(36, 40); g.lineTo(64, 40); g.moveTo(36, 49); g.lineTo(64, 49); g.stroke();
+      part(() => { g.moveTo(27, 36); g.lineTo(27, 20); g.lineTo(50, 5); g.lineTo(73, 20); g.lineTo(73, 36); g.closePath(); }, hg(27, 73, P.body));
+      g.beginPath(); g.moveTo(60, 13); g.lineTo(42, 30); g.strokeStyle = P.line; g.lineWidth = 5; g.stroke();
+      g.strokeStyle = P.glow; g.lineWidth = 2; g.stroke();
+    } else if (t === 4) { // DRAM 모듈: 세운 기판 + 칩 셋 + 금빛 접점 + 위쪽 고정 탭(성벽)
+      [[29, 8], [45, 8], [61, 8]].forEach(([x, y]) => part(() => rr(x, y, 10, 12, 1.5), hg(x, x + 10, P.body), 3));
+      part(() => rr(27, 16, 46, 73, 3), hg(27, 73, P.body));
+      for (let i = 0; i < 3; i++) {
+        const y = 21 + i * 15.5;
+        g.fillStyle = P.line; g.globalAlpha = 0.6;
+        for (let k = 0; k < 5; k++) { g.fillRect(33.5 + k * 7.5, y - 1.4, 2.2, 1.6); g.fillRect(33.5 + k * 7.5, y + 11.6, 2.2, 1.6); }
+        g.globalAlpha = 1;
+        part(() => rr(32, y, 36, 11.6, 1.2), vg(y, y + 12, P.chip), 1.8);
+        g.fillStyle = c ? "rgba(240,184,58,.55)" : "rgba(255,255,255,.22)"; g.fillRect(34.5, y + 2, 10, 1.6);
+      }
+      glowDot(64.5, 69, 2);
+      g.fillStyle = hg(29, 71, P.gold);
+      for (let x = 30; x < 70; x += 3.7) { if (x > 47 && x < 52) continue; g.fillRect(x, 74, 2.3, 13); }
+      g.fillStyle = P.line; g.fillRect(48.3, 80, 3.4, 9.5);
+    } else if (t === 5) { // GPU: 다섯 갈래 관(솔더볼) + 기판 + 코어 격자 다이 + 옆 HBM
+      part(() => { g.moveTo(15, 47); g.lineTo(19, 22); g.lineTo(31, 37); g.lineTo(35, 15); g.lineTo(45.5, 34); g.lineTo(50, 10); g.lineTo(54.5, 34); g.lineTo(65, 15); g.lineTo(69, 37); g.lineTo(81, 22); g.lineTo(85, 47); g.closePath(); }, vg(10, 47, P.gold));
+      [[19, 22], [35, 15], [50, 10], [65, 15], [81, 22]].forEach(([x, y]) => { part(() => g.arc(x, y, 4.6, 0, 7), dg(x - 4, y - 4, x + 4, y + 4, [P.metal[0], P.glow]), 2.2); });
+      part(() => rr(9, 42, 82, 48, 6), hg(9, 91, P.body));
+      [[14, 50], [14, 68], [74, 50], [74, 68]].forEach(([x, y]) => {
+        part(() => rr(x, y, 12, 14, 1.5), vg(y, y + 14, P.chip), 1.8);
+        g.fillStyle = c ? "rgba(240,184,58,.7)" : "rgba(255,255,255,.35)"; for (let k = 1; k < 4; k++) g.fillRect(x + 2, y + k * 3.4, 8, 0.9);
+      });
+      part(() => rr(30, 48, 40, 36, 2), P.die, 2.4);
+      g.save(); g.globalCompositeOperation = "lighter";
+      const rg = g.createRadialGradient(50, 66, 2, 50, 66, 24); rg.addColorStop(0, P.glow + "88"); rg.addColorStop(1, P.glow + "00");
+      g.fillStyle = rg; g.fillRect(30, 48, 40, 36);
+      for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) {
+        g.globalAlpha = 0.55 + ((i * 7 + j * 3) % 5) * 0.1; g.fillStyle = P.glow; g.fillRect(33.5 + i * 8.6, 51.5 + j * 8, 6.4, 5.6);
+      }
+      g.restore();
+      g.fillStyle = hg(12, 88, P.gold); for (let x = 14; x < 87; x += 5) g.fillRect(x, 86.5, 2.4, 2.2);
+    } else { // CPU: 십자 관 + 양 옆 뾰족 핀 + 패키지 + 금빛 뚜껑
+      part(() => { g.moveTo(46, 2); g.lineTo(54, 2); g.lineTo(54, 7.5); g.lineTo(60, 7.5); g.lineTo(60, 14.5); g.lineTo(54, 14.5); g.lineTo(54, 30); g.lineTo(46, 30); g.lineTo(46, 14.5); g.lineTo(40, 14.5); g.lineTo(40, 7.5); g.lineTo(46, 7.5); g.closePath(); }, vg(2, 30, P.gold), 3);
+      part(() => { g.moveTo(21, 31); g.lineTo(27, 14); g.lineTo(35, 31); g.closePath(); }, vg(14, 31, P.gold), 3);
+      part(() => { g.moveTo(65, 31); g.lineTo(73, 14); g.lineTo(79, 31); g.closePath(); }, vg(14, 31, P.gold), 3);
+      for (let i = 0; i < 5; i++) {
+        const y = 37 + i * 10;
+        part(() => g.rect(4.5, y, 9, 4.6), hg(4, 14, P.gold), 2);
+        part(() => g.rect(86.5, y, 9, 4.6), hg(86, 96, P.gold), 2);
+      }
+      part(() => rr(11, 27, 78, 64, 6), hg(11, 89, P.body));
+      part(() => rr(21, 37, 58, 44, 4), dg(21, 37, 79, 81, P.lid), 2.6);
+      g.strokeStyle = c ? "rgba(90,55,5,.55)" : "rgba(120,95,40,.45)"; g.lineWidth = 1.6; g.strokeRect(38, 49, 24, 20);
+      g.fillStyle = c ? "rgba(90,55,5,.7)" : "rgba(120,95,40,.6)"; g.beginPath(); g.arc(27.5, 43.5, 2.4, 0, 7); g.fill();
+      g.fillStyle = "rgba(255,255,255,.5)"; g.beginPath(); g.moveTo(24, 40); g.lineTo(52, 40); g.lineTo(32, 56); g.lineTo(24, 56); g.closePath(); g.globalAlpha = 0.35; g.fill(); g.globalAlpha = 1;
+      glowDot(50, 59, 2.6);
+    }
+  }
+  function sprite(code, px) {
+    const k = code * 4096 + px; let s = sprites.get(k);
+    if (!s) {
+      s = document.createElement("canvas"); s.width = s.height = px;
+      const g = s.getContext("2d"); g.scale(px / 100, px / 100); drawArt(g, code & 7, code >> 3);
+      if (sprites.size > 300) sprites.clear();
+      sprites.set(k, s);
+    }
+    return s;
+  }
+  function drawPc(code, x, y, size) {
+    const px = Math.max(8, Math.round(size * S * DPR));
+    ctx.drawImage(sprite(code, px), x, y, size, size);
+  }
+
+  // ================= 판 배치 =================
+  const SQ = 52, BX = 32, BY = 272, BS = SQ * 8, FR = 18;
+  const BC = { x: W / 2, y: BY + BS / 2 };   // 마주 보기 회전 중심 (판 가운데 = 화면 가운데)
+  let flip = false;
+  function sqXY(sq) { const f = sq & 7, r = sq >> 4, c = flip ? 7 - f : f, row = flip ? r : 7 - r; return { x: BX + c * SQ, y: BY + row * SQ }; }
+  function xyToSq(x, y) {
+    const c = Math.floor((x - BX) / SQ), row = Math.floor((y - BY) / SQ);
+    if (c < 0 || c > 7 || row < 0 || row > 7) return -1;
+    const f = flip ? 7 - c : c, r = flip ? row : 7 - row; return r * 16 + f;
+  }
+  const sqName = sq => "abcdefgh"[sq & 7] + ((sq >> 4) + 1);
+
+  // ================= 상태 =================
+  const START = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+  const E = ChessEngine();
+  const LV = [{ name: "인턴", sub: "쉬움" }, { name: "책임", sub: "보통" }, { name: "팹장", sub: "어려움" }];
+  const SIDE = ["은빛", "금빛"];
+  let state = "title", now = 0, last = performance.now();
+  let mode = store.get("chess.mode") === "pvp" ? "pvp" : "cpu";
+  let level = clamp(+(store.get("chess.level") || 1) | 0, 0, 2), colorPref = clamp(+(store.get("chess.color") || 0) | 0, 0, 2), human = 0;
+  let wins = [0, 0, 0];
+  try { const w = JSON.parse(store.get("chess.wins") || "null"); if (Array.isArray(w)) wins = [0, 1, 2].map(i => +w[i] || 0); } catch (e) {}
+  let startFen = START, hist = [], counts = new Map(), result = null, overAt = 0, reported = false, lastReport = null;
+  let sel = -1, targets = [], drag = null, promo = null, anim = null, lastText = "";
+  let thinking = false, thinkAt = 0, cpuJob = 0, thinkOverride = null;
+  let checkAt = -9, pops = [], sparks = [], capPops = [], armed = null, hits = [], ROT = false, bannerHidden = false;
+
+  function loadPos(fen) {
+    startFen = fen; hist = []; E.load(fen);
+    counts = new Map([[E.key(), 1]]);
+    sel = -1; targets = []; anim = null; drag = null; promo = null; lastText = ""; checkAt = -9;
+    pops = []; sparks = []; capPops = []; armed = null;
+  }
+  function startGame(o = {}) {
+    if (o.mode) mode = o.mode === "pvp" ? "pvp" : "cpu";
+    if (o.level != null) level = clamp(o.level | 0, 0, 2);
+    if (o.color != null) { const c = String(o.color).toLowerCase(); colorPref = c === "b" || c === "black" || c === "2" ? 2 : c === "random" || c === "r" ? 1 : 0; }
+    human = mode === "cpu" ? (colorPref === 1 ? (Math.random() < 0.5 ? 0 : 1) : colorPref === 2 ? 1 : 0) : 0;
+    flip = mode === "cpu" && human === 1;
+    store.set("chess.mode", mode); store.set("chess.level", String(level)); store.set("chess.color", String(colorPref));
+    cancelCpu(); loadPos(o.fen || START);
+    state = "play"; result = null; reported = false; lastReport = null; boardCache = null; bannerHidden = false;
+    sfx.start();
+    const r = evalEnd(); if (r) endGame(r); else maybeCpu();
+  }
+  const isHumanTurn = () => state === "play" && (mode === "pvp" || E.side === human) && !thinking;
+
+  // ================= CPU (웹 워커) =================
+  let worker = null, wid = 0;
+  const pending = new Map();
+  const WSRC = `const E=(${ChessEngine.toString()})();onmessage=e=>{const d=e.data;let r;try{E.load(d.fen);for(const u of d.moves){const m=E.fromUci(u);if(m)E.make(m);}r=E.think(d.opts);}catch(err){r={move:null,err:String(err)};}r.id=d.id;postMessage(r);};`;
+  function makeWorker() {
+    try {
+      const w = new Worker(URL.createObjectURL(new Blob([WSRC], { type: "text/javascript" })));
+      w.onmessage = e => { const cb = pending.get(e.data.id); if (cb) { pending.delete(e.data.id); cb(e.data); } };
+      w.onerror = () => { worker = null; const list = [...pending.values()]; pending.clear(); list.forEach(cb => cb({ move: null, retry: true })); };
+      return w;
+    } catch (e) { return null; }
+  }
+  worker = makeWorker();
+  function localThink(fen, moves, opts) {
+    const X = ChessEngine(); X.load(fen); moves.forEach(u => { const m = X.fromUci(u); if (m) X.make(m); });
+    return X.think(Object.assign({}, opts, { ms: Math.min(opts.ms || 1500, 800) }));
+  }
+  function ask(fen, moves, opts) {
+    return new Promise(res => {
+      if (worker) { const id = ++wid; pending.set(id, r => res(r.retry ? localThink(fen, moves, opts) : r)); worker.postMessage({ id, fen, moves, opts }); }
+      else setTimeout(() => res(localThink(fen, moves, opts)), 30);
+    });
+  }
+  function cancelCpu() {
+    cpuJob++; thinking = false;
+    if (worker && pending.size) { try { worker.terminate(); } catch (e) {} pending.clear(); worker = makeWorker(); }
+  }
+  function maybeCpu() { if (state === "play" && mode === "cpu" && E.side !== human && !thinking) scheduleCpu(); }
+  function scheduleCpu() {
+    const job = ++cpuJob; thinking = true; thinkAt = now;
+    const t0 = performance.now(), ov = thinkOverride;
+    const ms = ov != null ? ov : 1500;
+    const minDelay = ov != null ? Math.min(ov, 400) : [650, 600, 420][level] + Math.random() * 350;
+    ask(startFen, hist.map(h => h.uci), { level, ms }).then(r => {
+      if (job !== cpuJob || state !== "play") return;
+      const wait = Math.max(0, minDelay - (performance.now() - t0));
+      setTimeout(() => {
+        if (job !== cpuJob || state !== "play") return;
+        thinking = false;
+        const m = r && r.move ? E.fromUci(r.move) : 0;
+        if (m) applyMove(m); else { const L = E.legalMoves(); if (L.length) applyMove(L[0]); }
+      }, wait);
+    });
+  }
+
+  // ================= 수 두기 =================
+  function describe(h) {
+    const t = h.pc & 7;
+    if (h.castle) return `CPU 캐슬링 ${sqName(h.from)}→${sqName(h.to)} (${(h.to & 7) > 4 ? "짧게" : "길게"})`;
+    let s = `${KNAME[t]} ${sqName(h.from)}→${sqName(h.to)}`;
+    if (h.cap) s += ` · ${KNAME[h.cap & 7]} 잡음`;
+    if (h.pr) s += ` · ${KNAME[h.pr]} 승격`;
+    return s;
+  }
+  function applyMove(m, o = {}) {
+    const from = m & 127, to = (m >> 7) & 127, pr = (m >> 14) & 7, fl = m >> 17;
+    const pc = E.board[from], us = pc >> 3;
+    const capSq = fl & 2 ? (us ? to + 16 : to - 16) : to, cap = E.board[capSq];
+    if (!E.make(m)) return false;
+    const h = { m, uci: E.uci(m), from, to, pc, cap, capSq, pr, castle: !!(fl & 4), color: us };
+    hist.push(h);
+    const k = E.key(); counts.set(k, (counts.get(k) || 0) + 1);
+    h.check = E.inCheck();
+    const dur = o.fromXY ? 0.1 : 0.18;
+    anim = { t0: now, dur, from, to, pc, fromXY: o.fromXY || sqXY(from), cap, capSq, pr, landed: false };
+    if (h.castle) { const rf = to > from ? from + 3 : from - 4, rt = to > from ? from + 1 : from - 1; anim.rook = { from: rf, to: rt, pc: E.board[rt] }; }
+    sel = -1; targets = []; drag = null; armed = null;
+    lastText = describe(h);
+    setTimeout(() => {
+      if (cap) { sfx.capture(); vib(22); } else if (h.castle) { sfx.castle(); vib(10); } else { sfx.move(); vib(8); }
+      if (pr) sfx.promote();
+    }, dur * 1000);
+    const r = evalEnd();
+    if (r) endGame(r);
+    else {
+      if (h.check) { checkAt = now + dur; setTimeout(() => { sfx.check(); vib([20, 40, 20]); }, dur * 1000 + 60); pop("체크!", E.side); }
+      maybeCpu();
+    }
+    return true;
+  }
+  function insufficient() {
+    const minors = [];
+    for (let sq = 0; sq < 120; sq++) {
+      if (sq & 0x88) { sq += 7; continue; }
+      const t = E.board[sq] & 7; if (!t || t === 6) continue;
+      if (t === 1 || t === 4 || t === 5) return false;
+      minors.push({ t, c: ((sq >> 4) + (sq & 7)) & 1 });
+    }
+    if (minors.length <= 1) return true;
+    return minors.every(x => x.t === 3) && minors.every(x => x.c === minors[0].c);
+  }
+  function evalEnd() {
+    const legal = E.legalMoves();
+    if (!legal.length) return E.inCheck() ? { type: "mate", winner: E.side ^ 1 } : { type: "stalemate", winner: -1 };
+    if (insufficient()) return { type: "material", winner: -1 };
+    if (E.half >= 100) return { type: "fifty", winner: -1 };
+    if ((counts.get(E.key()) || 0) >= 3) return { type: "repetition", winner: -1 };
+    return null;
+  }
+  function endGame(r) {
+    result = r; state = "over"; overAt = now; cancelCpu(); sel = -1; targets = []; promo = null; drag = null; bannerHidden = false;
+    const d = anim ? anim.dur * 1000 + 120 : 0;
+    const humanWon = mode === "cpu" ? r.winner === human : r.winner >= 0;
+    setTimeout(() => {
+      if (r.winner === -1) sfx.draw(); else if (humanWon) sfx.mate(); else sfx.lose();
+      vib(r.type === "mate" ? [40, 60, 90] : 30);
+    }, d);
+    if (r.type === "mate") checkAt = now + (anim ? anim.dur : 0);
+    if (reported) return;
+    reported = true;
+    const cpu = mode === "cpu", hm = hist.filter(h => !cpu || h.color === human);
+    const s = {
+      mode: cpu ? 1 : 0, level: cpu ? level : -1,
+      win: cpu && r.winner === human ? 1 : 0, draw: r.winner === -1 ? 1 : 0,
+      moves: Math.ceil(hist.length / 2), mate: cpu && r.type === "mate" && r.winner === human ? 1 : 0,
+      promo: hm.filter(h => h.pr).length, castle: hm.some(h => h.castle) ? 1 : 0,
+    };
+    lastReport = s;
+    if (s.win) { wins[level]++; store.set("chess.wins", JSON.stringify(wins)); }
+    setTimeout(() => { try { if (window.FAB) FAB.report("chess", s); } catch (e) {} }, 900);
+  }
+  function resign(color) {
+    if (state !== "play") return;
+    endGame({ type: "resign", winner: color ^ 1, loser: color });
+  }
+  function undo() {
+    if (state !== "play" || mode !== "cpu") return;
+    if (!hist.some(h => h.color === human)) return;
+    cancelCpu();
+    const keep = hist.slice();
+    while (keep.length) { const h = keep.pop(); if (h.color === human) break; }
+    const sf = startFen; loadPos(sf);
+    for (const h of keep) { E.make(h.m); hist.push(h); const k = E.key(); counts.set(k, (counts.get(k) || 0) + 1); }
+    if (hist.length) lastText = describe(hist[hist.length - 1]);
+    sfx.undo(); vib(8);
+    maybeCpu();
+  }
+  function pop(text, forSide) { pops.push({ text, at: now + (anim ? anim.dur : 0), side: forSide }); }
+
+  // ================= 입력 =================
+  function toV(e) { return { x: (e.clientX - OX) / S, y: (e.clientY - OY) / S }; }
+  function hitAt(p) { for (let i = hits.length - 1; i >= 0; i--) { const h = hits[i]; if (p.x >= h.x && p.x <= h.x + h.w && p.y >= h.y && p.y <= h.y + h.h) return h; } return null; }
+  function selectSq(sq) {
+    sel = sq; targets = E.legalMoves().filter(m => (m & 127) === sq);
+  }
+  function tryMove(from, to, o = {}) {
+    const ms = E.legalMoves().filter(m => (m & 127) === from && ((m >> 7) & 127) === to);
+    if (!ms.length) return false;
+    if (ms.length > 1 || (ms[0] >> 14) & 7) {   // 승격: 고르게 한다
+      if (ms.length > 1) { promo = { from, to, moves: ms, color: E.side, at: now }; sel = from; targets = []; sfx.select(); return true; }
+    }
+    applyMove(ms[0], o);
+    return true;
+  }
+  addEventListener("pointerdown", e => {
+    if (e.button > 0) return;
+    audio(); wakeAudio();
+    const p = toV(e), h = hitAt(p);
+    if (h) { h.fn && h.fn(); return; }
+    if (state === "over" && bannerHidden) { bannerHidden = false; return; }
+    if (state !== "play" || promo) { if (promo && state === "play") { promo = null; sel = -1; } return; }
+    if (anim && now - anim.t0 < anim.dur) return;
+    if (!isHumanTurn()) return;
+    const sq = xyToSq(p.x, p.y);
+    if (sq < 0) { sel = -1; targets = []; return; }
+    const pc = E.board[sq];
+    if (sel >= 0 && targets.some(m => ((m >> 7) & 127) === sq)) { tryMove(sel, sq); return; }
+    if (pc && (pc >> 3) === E.side) {
+      const again = sel === sq;
+      selectSq(sq); sfx.select();
+      drag = { sq, x0: p.x, y0: p.y, x: p.x, y: p.y, active: false, again };
+      return;
+    }
+    if (sel >= 0) { sel = -1; targets = []; }
+  });
+  addEventListener("pointermove", e => {
+    if (!drag) return;
+    const p = toV(e); drag.x = p.x; drag.y = p.y;
+    if (!drag.active && Math.hypot(p.x - drag.x0, p.y - drag.y0) > 7) drag.active = true;
+  });
+  addEventListener("pointerup", e => {
+    if (!drag) return;
+    const d = drag; drag = null;
+    if (!d.active) { if (d.again) { sel = -1; targets = []; } return; }
+    if (state !== "play") return;
+    const p = toV(e), to = xyToSq(p.x, p.y);
+    if (to >= 0 && to !== d.sq && targets.some(m => ((m >> 7) & 127) === to)) {
+      tryMove(d.sq, to, { fromXY: { x: p.x - SQ / 2, y: p.y - SQ / 2 - dragLift() } });
+    } else if (to !== d.sq && to >= 0) sfx.bad();
+  });
+  addEventListener("pointercancel", () => { drag = null; });
+  addEventListener("keydown", e => { if (e.code === "Escape") { sel = -1; targets = []; promo = null; } });
+  addEventListener("contextmenu", e => e.preventDefault());
+  const dragLift = () => (matchMedia && matchMedia("(pointer: coarse)").matches ? 26 : 0);
+
+  // ================= 갱신 =================
+  function update(dt) {
+    if (anim && !anim.landed && now - anim.t0 >= anim.dur) {
+      anim.landed = true;
+      if (anim.cap) {
+        const c = sqXY(anim.capSq), cx = c.x + SQ / 2, cy = c.y + SQ / 2;
+        capPops.push({ code: anim.cap, x: c.x, y: c.y, at: now });
+        for (let i = 0; i < 22; i++) { const a = rand(0, Math.PI * 2), v = rand(60, 220); sparks.push({ x: cx, y: cy, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 40, t: 0, life: rand(0.3, 0.65), c: i % 3 ? "#ffd98a" : "#5dffc3" }); }
+      }
+      if (anim.pr) { const c = sqXY(anim.to); for (let i = 0; i < 16; i++) { const a = i / 16 * Math.PI * 2; sparks.push({ x: c.x + SQ / 2, y: c.y + SQ / 2, vx: Math.cos(a) * 150, vy: Math.sin(a) * 150, t: 0, life: 0.5, c: "#8fefff" }); } }
+    }
+    for (const s of sparks) { s.t += dt; s.x += s.vx * dt; s.y += s.vy * dt; s.vy += 380 * dt; s.vx *= Math.pow(0.2, dt); }
+    sparks = sparks.filter(s => s.t < s.life);
+    capPops = capPops.filter(c => now - c.at < 0.4);
+    pops = pops.filter(p => now - p.at < 1.2);
+    if (armed && now - armed.at > 2.5) armed = null;
+  }
+
+  // ================= 그리기 =================
+  function buildBg() {
+    const c = document.createElement("canvas");
+    c.width = Math.ceil((EX1 - EX0) * S * DPR); c.height = Math.ceil((EY1 - EY0) * S * DPR);
+    const g = c.getContext("2d"); g.setTransform(S * DPR, 0, 0, S * DPR, -EX0 * S * DPR, -EY0 * S * DPR);
+    const gr = g.createLinearGradient(0, EY0, 0, EY1);
+    gr.addColorStop(0, "#020605"); gr.addColorStop(0.5, "#05120e"); gr.addColorStop(1, "#071a14");
+    g.fillStyle = gr; g.fillRect(EX0, EY0, EX1 - EX0, EY1 - EY0);
+    let seed = 7; const rnd = () => (seed = (seed * 9301 + 49297) % 233280) / 233280;
+    g.lineWidth = 1.2; g.lineCap = "round";
+    for (let i = 0; i < 54; i++) {
+      let x = EX0 + rnd() * (EX1 - EX0), y = EY0 + rnd() * (EY1 - EY0);
+      g.strokeStyle = rnd() < 0.8 ? "rgba(93,255,195,.06)" : "rgba(255,181,71,.07)";
+      g.beginPath(); g.moveTo(x, y);
+      for (let k = 0; k < 4; k++) { const L = 30 + rnd() * 90; if (k % 2) x += (rnd() < 0.5 ? -1 : 1) * L; else y += (rnd() < 0.5 ? -1 : 1) * L; g.lineTo(x, y); }
+      g.stroke(); g.fillStyle = "rgba(93,255,195,.1)"; g.beginPath(); g.arc(x, y, 2.2, 0, 7); g.fill();
+    }
+    return c;
+  }
+  // 판: 칩 패키지 테두리 + 금빛 핀 + 실크스크린 좌표, 밝은 칸은 실리콘 다이, 어두운 칸은 PCB
+  const BCY0 = BY - FR - 14, BCH = BS + (FR + 14) * 2;
+  function buildBoard() {
+    const c = document.createElement("canvas");
+    c.width = Math.ceil(W * S * DPR); c.height = Math.ceil(BCH * S * DPR);
+    const g = c.getContext("2d"); g.setTransform(S * DPR, 0, 0, S * DPR, 0, -BCY0 * S * DPR);
+    const x0 = BX - FR, y0 = BY - FR, wd = BS + FR * 2;
+    // 핀
+    const pin = (x, y, w, h) => { const gr = g.createLinearGradient(x, y, x + w, y + h); gr.addColorStop(0, "#fff0b0"); gr.addColorStop(0.5, "#d9a93a"); gr.addColorStop(1, "#8a6216"); g.fillStyle = gr; g.fillRect(x, y, w, h); };
+    for (let i = 0; i < 30; i++) {
+      const p = x0 + 14 + i * ((wd - 28) / 29) - 2.5;
+      pin(p, y0 - 7, 5, 8); pin(p, y0 + wd - 1, 5, 8); pin(x0 - 7, p, 8, 5); pin(x0 + wd - 1, p, 8, 5);
+    }
+    // 패키지 몸
+    const pk = g.createLinearGradient(0, y0, 0, y0 + wd); pk.addColorStop(0, "#17201d"); pk.addColorStop(1, "#0a110f");
+    g.fillStyle = pk; g.beginPath(); g.roundRect ? g.roundRect(x0, y0, wd, wd, 10) : g.rect(x0, y0, wd, wd); g.fill();
+    g.strokeStyle = "rgba(255,207,58,.55)"; g.lineWidth = 1.5; g.stroke();
+    g.strokeStyle = "rgba(255,255,255,.06)"; g.lineWidth = 1; g.strokeRect(x0 + 5, y0 + 5, wd - 10, wd - 10);
+    // 1번 핀 표시
+    g.fillStyle = "#ffcf3a"; g.beginPath(); g.moveTo(x0 + 4, y0 + 4); g.lineTo(x0 + 13, y0 + 4); g.lineTo(x0 + 4, y0 + 13); g.closePath(); g.fill();
+    // 칸
+    let seed = 3; const rnd = () => (seed = (seed * 9301 + 49297) % 233280) / 233280;
+    for (let row = 0; row < 8; row++) for (let col = 0; col < 8; col++) {
+      const x = BX + col * SQ, y = BY + row * SQ, light = (row + col) % 2 === 0;
+      if (light) {
+        const gr = g.createLinearGradient(x, y, x + SQ, y + SQ);
+        gr.addColorStop(0, "#cbd5da"); gr.addColorStop(0.55, "#b6c2c8"); gr.addColorStop(1, "#a5b2b9");
+        g.fillStyle = gr; g.fillRect(x, y, SQ, SQ);
+        const ir = g.createLinearGradient(x, y + SQ, x + SQ, y);
+        ir.addColorStop(0, "rgba(170,150,255,.10)"); ir.addColorStop(0.5, "rgba(255,255,255,.0)"); ir.addColorStop(1, "rgba(120,255,220,.10)");
+        g.fillStyle = ir; g.fillRect(x, y, SQ, SQ);
+        g.strokeStyle = "rgba(255,255,255,.55)"; g.lineWidth = 1; g.strokeRect(x + 2.5, y + 2.5, SQ - 5, SQ - 5);
+        g.fillStyle = "rgba(90,110,118,.35)";
+        [[4, 4], [SQ - 7, 4], [4, SQ - 7], [SQ - 7, SQ - 7]].forEach(([dx, dy]) => g.fillRect(x + dx, y + dy, 3, 3));
+      } else {
+        const gr = g.createLinearGradient(x, y, x + SQ, y + SQ);
+        gr.addColorStop(0, "#14523c"); gr.addColorStop(1, "#0c3a2a");
+        g.fillStyle = gr; g.fillRect(x, y, SQ, SQ);
+        g.save(); g.beginPath(); g.rect(x, y, SQ, SQ); g.clip();
+        g.lineWidth = 1.3; g.lineCap = "round";
+        for (let k = 0; k < 3; k++) {
+          let px = x + 6 + rnd() * (SQ - 12), py = y + (rnd() < 0.5 ? 0 : SQ);
+          g.strokeStyle = rnd() < 0.75 ? "rgba(93,255,195,.16)" : "rgba(255,200,90,.18)";
+          g.beginPath(); g.moveTo(px, py);
+          const ny = y + 8 + rnd() * (SQ - 16); g.lineTo(px, ny);
+          const nx = clamp(px + (rnd() < 0.5 ? -1 : 1) * (8 + rnd() * 18), x + 4, x + SQ - 4); g.lineTo(nx, ny);
+          g.stroke(); g.fillStyle = "rgba(93,255,195,.22)"; g.beginPath(); g.arc(nx, ny, 1.8, 0, 7); g.fill();
+        }
+        g.restore();
+      }
+    }
+    g.strokeStyle = "rgba(0,0,0,.6)"; g.lineWidth = 2; g.strokeRect(BX - 1, BY - 1, BS + 2, BS + 2);
+    // 실크스크린 좌표
+    g.fillStyle = "rgba(230,255,244,.78)"; g.font = `700 10px ${FONT.num}`; g.textAlign = "center"; g.textBaseline = "middle";
+    for (let i = 0; i < 8; i++) {
+      const f = flip ? 7 - i : i, r = flip ? i + 1 : 8 - i;
+      g.fillText("abcdefgh"[f], BX + i * SQ + SQ / 2, BY + BS + FR / 2 + 0.5);
+      g.fillText(String(r), BX - FR / 2, BY + i * SQ + SQ / 2);
+      if (mode === "pvp") {   // 위쪽 사람에게는 뒤집힌 글씨로 한 벌 더
+        g.save(); g.translate(BX + i * SQ + SQ / 2, BY - FR / 2 - 0.5); g.rotate(Math.PI); g.fillText("abcdefgh"[f], 0, 0); g.restore();
+        g.save(); g.translate(BX + BS + FR / 2, BY + i * SQ + SQ / 2); g.rotate(Math.PI); g.fillText(String(r), 0, 0); g.restore();
+      }
+    }
+    g.font = `700 7px ${FONT.num}`; g.fillStyle = "rgba(255,207,58,.55)"; g.textAlign = "right";
+    if (mode !== "pvp") g.fillText("SC-64 · 8×8 DIE ARRAY", BX + BS + FR - 8, BY - FR / 2);
+    return c;
+  }
+
+  function rrect(x, y, w, h, r) { ctx.beginPath(); if (ctx.roundRect) ctx.roundRect(x, y, w, h, r); else ctx.rect(x, y, w, h); }
+  function txt(s, x, y, font, color, align = "left", base = "alphabetic") { ctx.font = font; ctx.fillStyle = color; ctx.textAlign = align; ctx.textBaseline = base; ctx.fillText(s, x, y); }
+  function button(id, x, y, w, h, label, o = {}) {
+    const dis = !!o.disabled, on = !!o.on, isArmed = armed && armed.id === id;
+    ctx.save();
+    rrect(x, y, w, h, o.r || 12);
+    ctx.fillStyle = o.primary ? "rgba(93,255,195,.92)" : isArmed ? "rgba(255,90,80,.28)" : on ? "rgba(93,255,195,.16)" : "rgba(4,20,15,.78)";
+    ctx.fill();
+    ctx.lineWidth = on || o.primary ? 2 : 1.5;
+    ctx.strokeStyle = isArmed ? "#ff6a5f" : on ? "#5dffc3" : o.primary ? "#bfffe8" : "rgba(93,255,195,.32)";
+    ctx.stroke();
+    const col = dis ? "rgba(111,165,143,.45)" : o.primary ? "#03140e" : isArmed ? "#ffd1cc" : on ? "#e6fff4" : "#cfe9dd";
+    const lab = isArmed ? (o.armLabel || "한 번 더") : label;
+    if (o.sub) {
+      txt(lab, x + w / 2, y + h / 2 - 3, `${o.fs || 18}px ${FONT.kr}`, col, "center", "alphabetic");
+      txt(o.sub, x + w / 2, y + h / 2 + 15, `600 12px ${FONT.ui}`, on ? "#9ff5d6" : "rgba(160,200,185,.75)", "center", "alphabetic");
+    } else txt(lab, x + w / 2, y + h / 2 + 1, `${o.fs || 17}px ${FONT.kr}`, col, "center", "middle");
+    if (o.badge) { txt(o.badge, x + w - 8, y + 15, `700 10px ${FONT.ui}`, "#ffcf3a", "right", "alphabetic"); }
+    ctx.restore();
+    if (!dis) hits.push({ id, x: ROT ? W - x - w : x, y: ROT ? H - y - h : y, w, h, fn: o.fn });
+  }
+  function armOr(id, fn) { return () => { if (armed && armed.id === id && now - armed.at < 2.5) { armed = null; fn(); } else { armed = { id, at: now }; sfx.select(); } }; }
+
+  function drawBoard() {
+    if (!boardCache) boardCache = buildBoard();
+    ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(boardCache, Math.round(OX * DPR), Math.round((OY + BCY0 * S) * DPR));
+    ctx.restore();
+    // 직전 수
+    const lastH = hist[hist.length - 1];
+    if (lastH) for (const sq of [lastH.from, lastH.to]) { const p = sqXY(sq); ctx.fillStyle = "rgba(255,196,60,.34)"; ctx.fillRect(p.x, p.y, SQ, SQ); ctx.strokeStyle = "rgba(255,207,58,.65)"; ctx.lineWidth = 1.5; ctx.strokeRect(p.x + 1, p.y + 1, SQ - 2, SQ - 2); }
+    // 고른 칸
+    if (sel >= 0) { const p = sqXY(sel); ctx.fillStyle = "rgba(93,255,195,.38)"; ctx.fillRect(p.x, p.y, SQ, SQ); ctx.strokeStyle = "#5dffc3"; ctx.lineWidth = 2.5; ctx.strokeRect(p.x + 1.5, p.y + 1.5, SQ - 3, SQ - 3); }
+    // 체크: 킹 칸이 빨갛게 맥동
+    const chkSide = state !== "title" && E.inCheck() && now >= checkAt ? E.side : -1;
+    if (chkSide >= 0) {
+      const ks = E.king[chkSide], p = sqXY(ks), cx = p.x + SQ / 2, cy = p.y + SQ / 2, pulse = 0.65 + Math.sin(now * 7) * 0.25;
+      const rg = ctx.createRadialGradient(cx, cy, 2, cx, cy, SQ * 0.75);
+      rg.addColorStop(0, `rgba(255,60,50,${0.95 * pulse})`); rg.addColorStop(0.55, `rgba(255,40,40,${0.5 * pulse})`); rg.addColorStop(1, "rgba(255,40,40,0)");
+      ctx.fillStyle = rg; ctx.fillRect(p.x - 6, p.y - 6, SQ + 12, SQ + 12);
+      ctx.strokeStyle = `rgba(255,90,80,${pulse})`; ctx.lineWidth = 2.5; ctx.strokeRect(p.x + 1.5, p.y + 1.5, SQ - 3, SQ - 3);
+    }
+    // 말
+    const A = anim && now - anim.t0 < anim.dur ? anim : null;
+    const hideSq = new Set();
+    if (A) { hideSq.add(A.to); if (A.rook) hideSq.add(A.rook.to); }
+    if (drag && drag.active) hideSq.add(drag.sq);
+    for (let sq = 0; sq < 120; sq++) {
+      if (sq & 0x88) { sq += 7; continue; }
+      const pc = E.board[sq]; if (!pc || hideSq.has(sq)) continue;
+      const p = sqXY(sq);
+      if (sq === sel && !drag) drawPc(pc, p.x - 2, p.y - 4, SQ + 4); else drawPc(pc, p.x, p.y, SQ);
+    }
+    // 잡힐 말은 날아온 말이 닿을 때까지 남아 있다
+    if (A && A.cap) { const p = sqXY(A.capSq); drawPc(A.cap, p.x, p.y, SQ); }
+    // 갈 수 있는 칸
+    for (const m of targets) {
+      const to = (m >> 7) & 127, p = sqXY(to), cx = p.x + SQ / 2, cy = p.y + SQ / 2;
+      if (E.board[to] || ((m >> 17) & 2)) {
+        ctx.strokeStyle = "rgba(93,255,195,.95)"; ctx.lineWidth = 4; ctx.beginPath(); ctx.arc(cx, cy, SQ / 2 - 4, 0, 7); ctx.stroke();
+        ctx.strokeStyle = "rgba(0,40,28,.5)"; ctx.lineWidth = 1.2; ctx.beginPath(); ctx.arc(cx, cy, SQ / 2 - 6.5, 0, 7); ctx.stroke();
+      } else {
+        ctx.fillStyle = "rgba(93,255,195,.9)"; ctx.strokeStyle = "rgba(0,40,28,.65)"; ctx.lineWidth = 1.5;
+        ctx.beginPath(); ctx.arc(cx, cy, 7, 0, 7); ctx.fill(); ctx.stroke();
+      }
+    }
+    // 움직이는 말
+    if (A) {
+      const u = easeInOut(clamp((now - A.t0) / A.dur, 0, 1)), q = sqXY(A.to);
+      const x = lerp(A.fromXY.x, q.x, u), y = lerp(A.fromXY.y, q.y, u) - Math.sin(u * Math.PI) * 6;
+      if (A.rook) { const r0 = sqXY(A.rook.from), r1 = sqXY(A.rook.to); drawPc(A.rook.pc, lerp(r0.x, r1.x, u), lerp(r0.y, r1.y, u), SQ); }
+      drawPc(A.pc, x - 2, y - 2, SQ + 4);
+    }
+    // 잡힌 말이 튀어 오르며 사라진다
+    for (const c of capPops) {
+      const u = (now - c.at) / 0.4, k = 1 + u * 0.5;
+      ctx.globalAlpha = 1 - u; drawPc(c.code, c.x + SQ / 2 - SQ * k / 2, c.y + SQ / 2 - SQ * k / 2 - u * 14, SQ * k); ctx.globalAlpha = 1;
+    }
+    // 끄는 말
+    if (drag && drag.active) {
+      const ov = xyToSq(drag.x, drag.y);
+      if (ov >= 0 && targets.some(m => ((m >> 7) & 127) === ov)) { const p = sqXY(ov); ctx.strokeStyle = "#e6fff4"; ctx.lineWidth = 3; ctx.strokeRect(p.x + 1.5, p.y + 1.5, SQ - 3, SQ - 3); }
+      const z = SQ * 1.25; drawPc(E.board[drag.sq], drag.x - z / 2, drag.y - z / 2 - dragLift(), z);
+    }
+    // 불꽃
+    for (const s of sparks) { ctx.globalAlpha = 1 - s.t / s.life; ctx.fillStyle = s.c; ctx.fillRect(s.x - 2, s.y - 2, 4, 4); }
+    ctx.globalAlpha = 1;
+  }
+
+  // 잡은 말 트레이 (그 색이 잡은 상대 말)
+  function captured(color) {
+    const list = hist.filter(h => h.color === color && h.cap).map(h => h.cap);
+    list.sort((a, b) => (b & 7) - (a & 7)); return list;
+  }
+  function material(color) {
+    const V = [0, 1, 3, 3, 5, 9, 0]; let s = 0;
+    for (let sq = 0; sq < 120; sq++) { if (sq & 0x88) { sq += 7; continue; } const p = E.board[sq]; if (p) s += ((p >> 3) === color ? 1 : -1) * V[p & 7]; }
+    return s;
+  }
+  function tray(color, xr, y) {
+    const list = captured(color); let x = xr;
+    const mat = material(color);
+    ctx.save();
+    if (mat > 0) { txt(`+${mat}`, x, y + 15, `700 13px ${FONT.num}`, "#ffcf3a", "right"); x -= 30; }
+    for (let i = list.length - 1; i >= 0; i--) { const step = list.length > 9 ? 13 : 17; drawPc(list[i], x - 24, y - 2, 24); x -= step; }
+    ctx.restore();
+  }
+  function swatch(color, x, y, r) {
+    const g = ctx.createLinearGradient(x - r, y - r, x + r, y + r);
+    if (color) { g.addColorStop(0, "#4a4f55"); g.addColorStop(1, "#121416"); } else { g.addColorStop(0, "#ffffff"); g.addColorStop(1, "#9aa6ae"); }
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill();
+    ctx.strokeStyle = color ? "#e0aa3c" : "#18242c"; ctx.lineWidth = 2; ctx.stroke();
+  }
+  // 아래쪽 사람 판넬 (마주 보기에서는 이걸 180° 돌려 위쪽 사람 것으로 쓴다)
+  function drawPlayerPanel(color) {
+    const pvp = mode === "pvp", my = E.side === color && state === "play";
+    const y0 = BY + BS + FR + 12;
+    // 차례 표시: 판 가장자리 쪽 빛줄
+    if (my && !(pvp ? false : thinking)) {
+      const a = 0.45 + Math.sin(now * 3) * 0.2;
+      ctx.fillStyle = `rgba(93,255,195,${a})`; rrect(BX + 40, BY + BS + FR + 2, BS - 80, 3, 2); ctx.fill();
+    }
+    swatch(color, 30, y0 + 16, 10);
+    const who = pvp ? `${SIDE[color]}` : `나 · ${SIDE[color]}`;
+    txt(who, 48, y0 + 23, `20px ${FONT.kr}`, "#e6fff4");
+    ctx.font = `20px ${FONT.kr}`; const ww = ctx.measureText(who).width;
+    if (state === "play") {
+      const lbl = my ? "내 차례" : pvp ? "상대 차례" : "CPU 차례", px = 58 + ww;
+      ctx.font = `14px ${FONT.kr}`; const lw = ctx.measureText(lbl).width + 18;
+      rrect(px, y0 + 5, lw, 24, 12); ctx.fillStyle = my ? "rgba(93,255,195,.9)" : "rgba(4,20,15,.7)"; ctx.fill();
+      if (!my) { ctx.strokeStyle = "rgba(93,255,195,.3)"; ctx.lineWidth = 1; ctx.stroke(); }
+      txt(lbl, px + lw / 2, y0 + 17.5, `14px ${FONT.kr}`, my ? "#03140e" : "#6fa58f", "center", "middle");
+    }
+    tray(color, W - 26, y0 + 4);
+    // 상태 줄
+    const inChk = state === "play" && E.side === color && E.inCheck() && now >= checkAt;
+    if (inChk) txt(`체크! ${pvp || color === human ? "CPU 칩을 지키세요" : ""}`, 26, y0 + 58, `18px ${FONT.kr}`, "#ff6a5f");
+    else if (promo && promo.color === color) txt("승격할 칩을 고르세요", 26, y0 + 58, `16px ${FONT.kr}`, "#ffcf3a");
+    else if (lastText) {
+      const lh = hist[hist.length - 1], mine = lh && lh.color === color;
+      txt(`직전 수 · ${pvp || !lh ? (mine ? "나" : "상대") : mine ? "나" : "CPU"}`, 26, y0 + 58, `600 12px ${FONT.ui}`, "#6fa58f");
+      txt(lastText, 26, y0 + 78, `15px ${FONT.kr}`, "#cfe9dd");
+    } else if (state === "play") txt(color === 0 ? "은빛이 먼저 둡니다 · 칩을 눌러 보세요" : "금빛은 나중에 둡니다", 26, y0 + 62, `600 13px ${FONT.ui}`, "#6fa58f");
+    // 단추
+    const by = Math.max(y0 + 100, EY1 - 70);
+    if (state === "play") {
+      if (!pvp) {
+        const can = hist.some(h => h.color === human) && !promo;
+        button("undo", 16, by, 100, 48, "무르기", { disabled: !can, fn: undo });
+        button("new", 124, by, 100, 48, "새 판", { fn: armOr("new", () => { cancelCpu(); state = "title"; }), armLabel: "그만 둘까요?", fs: 16 });
+        button("resign", 232, by, 100, 48, "기권", { fn: armOr("resign", () => resign(human)), armLabel: "정말 기권?", fs: 16 });
+      } else {
+        const id = "new" + color, rid = "resign" + color;
+        button(id, 16, by, 110, 48, "새 판", { fn: armOr(id, () => { state = "title"; }), armLabel: "그만 둘까요?", fs: 16 });
+        button(rid, 134, by, 110, 48, "기권", { fn: armOr(rid, () => resign(color)), armLabel: "정말 기권?", fs: 16 });
+      }
+    }
+  }
+  function drawCpuPanel() {
+    const cpuC = human ^ 1, y0 = BY - FR - 64;
+    // 머리글
+    const hy = Math.max(EY0 + 44, y0 - 84);
+    txt("반도체 체스", 24, hy, `26px ${FONT.kr}`, "#e6fff4");
+    txt("SEMICONDUCTOR CHESS", 24, hy + 18, `700 9px ${FONT.num}`, "#6fa58f");
+    const wn = wins[level];
+    txt(wn ? `${LV[level].name} 상대 ${wn}승` : `${LV[level].name} 상대 첫 승 도전`, W - 24, hy, `15px ${FONT.kr}`, wn ? "#ffcf3a" : "#6fa58f", "right");
+    // CPU 얼굴
+    const fx = 26, fy = y0, th = thinking && state === "play";
+    ctx.save();
+    ctx.fillStyle = "#d9b45a";
+    for (let i = 0; i < 4; i++) { ctx.fillRect(fx - 5, fy + 8 + i * 9, 5, 4); ctx.fillRect(fx + 44, fy + 8 + i * 9, 5, 4); ctx.fillRect(fx + 8 + i * 9, fy - 5, 4, 5); ctx.fillRect(fx + 8 + i * 9, fy + 44, 4, 5); }
+    rrect(fx, fy, 44, 44, 7); ctx.fillStyle = cpuC ? "#15181b" : "#c9d2d8"; ctx.fill(); ctx.strokeStyle = cpuC ? "#e0aa3c" : "#18242c"; ctx.lineWidth = 2; ctx.stroke();
+    const eye = th ? (Math.floor(now * 6) % 2 ? "#ffb547" : "#ff4b4b") : result && result.winner === cpuC ? "#5dffc3" : "#ff4b4b";
+    ctx.fillStyle = eye; ctx.shadowColor = eye; ctx.shadowBlur = 8;
+    const blink = !th && (now % 3.2) < 0.12 ? 2 : 9;
+    ctx.fillRect(fx + 10, fy + 15 + (9 - blink) / 2, 8, blink); ctx.fillRect(fx + 26, fy + 15 + (9 - blink) / 2, 8, blink);
+    ctx.shadowBlur = 0; ctx.fillStyle = cpuC ? "#55666a" : "#6b7a84"; ctx.fillRect(fx + 13, fy + 32, 18, 3);
+    ctx.restore();
+    txt(`CPU · ${LV[level].name}`, 84, fy + 20, `20px ${FONT.kr}`, "#e6fff4");
+    swatch(cpuC, 84 + 8, fy + 37, 6);
+    let st;
+    if (state === "over") st = result.winner === cpuC ? "이겼다!" : result.winner === -1 ? "비겼다" : "졌다…";
+    else if (th) st = "연산 중" + ".".repeat(1 + Math.floor(now * 3) % 3);
+    else st = E.side === cpuC ? "곧 둡니다" : "당신 차례를 기다리는 중";
+    txt(`${SIDE[cpuC]} · ${st}`, 104, fy + 41, `600 13px ${FONT.ui}`, th ? "#ffb547" : "#6fa58f");
+    if (th) {   // 생각 진행 막대
+      const u = ((now - thinkAt) * 0.8) % 1;
+      ctx.fillStyle = "rgba(255,181,71,.18)"; ctx.fillRect(84, fy + 50, 150, 3);
+      ctx.fillStyle = "#ffb547"; ctx.fillRect(84 + u * 120, fy + 50, 30, 3);
+    }
+    tray(cpuC, W - 26, fy + 8);
+    if (E.side === cpuC && state === "play") { const a = 0.4 + Math.sin(now * 3) * 0.2; ctx.fillStyle = `rgba(255,181,71,${a})`; rrect(BX + 40, BY - FR - 5, BS - 80, 3, 2); ctx.fill(); }
+  }
+  function withRot(fn) { ctx.save(); ctx.translate(W, H); ctx.rotate(Math.PI); ROT = true; try { fn(); } finally { ROT = false; ctx.restore(); } }
+
+  // 승격 고르기 (아래쪽 사람 기준 좌표; 위쪽 사람이면 돌려서 그린다)
+  function drawPromo() {
+    const c = promo.color, x0 = 28, y0 = BY + BS - 170, w = W - 56, h = 160;
+    ctx.save();
+    ctx.fillStyle = "rgba(2,8,6,.4)"; ctx.fillRect(BX, BY, BS, BS);
+    rrect(x0, y0, w, h, 16); ctx.fillStyle = "rgba(6,22,17,.96)"; ctx.fill(); ctx.strokeStyle = "#ffcf3a"; ctx.lineWidth = 2; ctx.stroke();
+    txt("승격! 어떤 칩으로 바꿀까요?", W / 2, y0 + 28, `18px ${FONT.kr}`, "#ffcf3a", "center");
+    const opts = [5, 4, 3, 2], tw = (w - 30) / 4;
+    opts.forEach((t, i) => {
+      const tx = x0 + 15 + i * tw, ty = y0 + 40;
+      rrect(tx + 3, ty, tw - 6, 110, 12); ctx.fillStyle = i === 0 ? "rgba(93,255,195,.14)" : "rgba(255,255,255,.04)"; ctx.fill();
+      ctx.strokeStyle = i === 0 ? "#5dffc3" : "rgba(93,255,195,.3)"; ctx.lineWidth = 1.5; ctx.stroke();
+      drawPc(t | c << 3, tx + tw / 2 - 30, ty + 4, 60);
+      txt(KNAME[t], tx + tw / 2, ty + 80, `16px ${FONT.kr}`, "#e6fff4", "center");
+      txt(`${SYM[t]} ${CNAME[t]}`, tx + tw / 2, ty + 99, `600 12px ${FONT.ui}`, "#6fa58f", "center");
+      const m = promo.moves.find(mm => ((mm >> 14) & 7) === t);
+      hits.push({ id: "promo" + t, x: ROT ? W - tx - tw : tx, y: ROT ? H - ty - 110 : ty, w: tw, h: 110, fn: () => { const p = promo; promo = null; if (p && m) applyMove(m); } });
+    });
+    ctx.restore();
+  }
+  const RTEXT = {
+    mate: "체크메이트!", stalemate: "스테일메이트", repetition: "무승부", fifty: "무승부", material: "무승부", resign: "기권",
+  };
+  const RWHY = {
+    stalemate: "체크는 아닌데 둘 수 있는 수가 없습니다", repetition: "같은 배치가 세 번 나왔습니다", fifty: "50수 동안 잡지도, 트랜지스터를 움직이지도 않았습니다",
+    material: "체크메이트할 칩이 모자랍니다",
+  };
+  // 결과 띠. viewer = 보는 사람 색 (CPU 대결이면 사람), cy = 띠 가운데 높이
+  function drawBanner(viewer, cy, compact) {
+    const e = now - overAt - (anim ? anim.dur : 0) - 0.35; if (e < 0) return;
+    const a = clamp(e / 0.3, 0, 1), sc = 0.85 + easeOut(a) * 0.15, r = result;
+    const w = W - 48, h = compact ? 170 : 210, x0 = 24, y0 = cy - h / 2;
+    ctx.save(); ctx.globalAlpha = a;
+    ctx.translate(W / 2, cy); ctx.scale(sc, sc); ctx.translate(-W / 2, -cy);
+    rrect(x0, y0, w, h, 18);
+    const won = r.winner === viewer, lost = r.winner >= 0 && !won;
+    ctx.fillStyle = "rgba(4,14,11,.93)"; ctx.fill();
+    ctx.strokeStyle = won ? "#ffcf3a" : lost ? "rgba(255,106,95,.8)" : "#5dffc3"; ctx.lineWidth = 2.5; ctx.stroke();
+    let title = RTEXT[r.type], sub;
+    const cpu = mode === "cpu";
+    if (r.type === "mate") sub = won ? (cpu ? `승리! ${LV[level].name} CPU를 꺾었습니다` : `승리! ${SIDE[viewer]}이 이겼습니다`) : (cpu ? "CPU 승리 — 다시 도전해 보세요" : `${SIDE[r.winner]} 승리`);
+    else if (r.type === "resign") { title = won ? "상대 기권" : "기권"; sub = won ? (cpu ? "CPU가 물러났습니다" : `${SIDE[viewer]} 승리!`) : (cpu ? "CPU 승리" : `${SIDE[r.winner]} 승리`); }
+    else sub = RWHY[r.type];
+    ctx.shadowColor = won ? "rgba(255,207,58,.8)" : "rgba(93,255,195,.6)"; ctx.shadowBlur = 18;
+    txt(title, W / 2, y0 + (compact ? 54 : 64), `${compact ? 40 : 48}px ${FONT.kr}`, won ? "#ffcf3a" : lost ? "#ff8a80" : "#e6fff4", "center");
+    ctx.shadowBlur = 0;
+    txt(sub, W / 2, y0 + (compact ? 84 : 98), `17px ${FONT.kr}`, "#cfe9dd", "center");
+    if (r.type === "mate" || r.type === "resign") {
+      if (won && cpu && wins[level]) txt(`${LV[level].name} 상대 통산 ${wins[level]}승 · ${Math.ceil(hist.length / 2)}수`, W / 2, y0 + (compact ? 104 : 122), `600 13px ${FONT.ui}`, "#6fa58f", "center");
+      else txt(`${Math.ceil(hist.length / 2)}수 만에`, W / 2, y0 + (compact ? 104 : 122), `600 13px ${FONT.ui}`, "#6fa58f", "center");
+    }
+    ctx.restore();
+    if (a >= 0.5) {
+      ctx.save(); ctx.globalAlpha = a;
+      const bw = (w - 44) / 3, by = y0 + h - 60;
+      button("again" + viewer, x0 + 14, by, bw, 46, "다시 하기", { primary: true, fs: 17, fn: () => startGame() });
+      button("board" + viewer, x0 + 22 + bw, by, bw, 46, "판 보기", { fs: 16, fn: () => { bannerHidden = true; } });
+      button("home" + viewer, x0 + 30 + bw * 2, by, bw, 46, "처음으로", { fs: 16, fn: () => { state = "title"; } });
+      ctx.restore();
+    }
+  }
+  function drawPops() {
+    for (const p of pops) {
+      const e = now - p.at; if (e < 0 || e > 1.1) continue;
+      const a = e < 0.15 ? e / 0.15 : e > 0.8 ? (1.1 - e) / 0.3 : 1, sc = e < 0.15 ? 0.6 + e / 0.15 * 0.5 : 1.1 - Math.min(0.1, (e - 0.15));
+      const draw = () => {
+        const cy = mode === "pvp" ? BY + BS * 0.72 : BY + BS / 2;
+        ctx.save(); ctx.globalAlpha = a; ctx.translate(W / 2, cy); ctx.scale(sc, sc);
+        ctx.font = `54px ${FONT.kr}`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+        ctx.lineWidth = 8; ctx.strokeStyle = "rgba(40,0,0,.85)"; ctx.strokeText(p.text, 0, 0);
+        ctx.shadowColor = "rgba(255,60,50,.9)"; ctx.shadowBlur = 24; ctx.fillStyle = "#ff5a4f"; ctx.fillText(p.text, 0, 0);
+        ctx.restore();
+      };
+      if (mode === "pvp" && p.side === 1) withRot(draw); else draw();
+    }
+  }
+
+  // ================= 첫 화면 =================
+  function drawTitle() {
+    ctx.save();
+    const top = Math.max(EY0 + 20, 0);
+    txt("SEMICONDUCTOR CHESS", W / 2, top + 70, `700 13px ${FONT.num}`, "#6fa58f", "center");
+    ctx.shadowColor = "rgba(93,255,195,.7)"; ctx.shadowBlur = 22;
+    txt("반도체 체스", W / 2, top + 134, `62px ${FONT.kr}`, "#e6fff4", "center");
+    ctx.shadowBlur = 0;
+    txt("칩으로 두는 체스 한 판", W / 2, top + 166, `600 15px ${FONT.ui}`, "#9cc9b6", "center");
+    // 말 소개: 칩 위계
+    const sy = top + 190;
+    rrect(16, sy, W - 32, 150, 16); ctx.fillStyle = "rgba(4,20,15,.6)"; ctx.fill(); ctx.strokeStyle = "rgba(93,255,195,.22)"; ctx.lineWidth = 1.5; ctx.stroke();
+    const order = [6, 5, 4, 3, 2, 1];
+    order.forEach((t, i) => {
+      const cx = 16 + (W - 32) / 6 * (i + 0.5), bob = Math.sin(now * 2 + i * 0.7) * 2;
+      drawPc(t | ((i % 2) << 3), cx - 32, sy + 12 + bob, 64);
+      txt(KNAME[t], cx, sy + 102, `${KNAME[t].length > 4 ? 13 : 15}px ${FONT.kr}`, "#e6fff4", "center");
+      txt(`${SYM[t]} ${CNAME[t]}`, cx, sy + 122, `600 12px ${FONT.ui}`, "#6fa58f", "center");
+    });
+    txt("은빛 실리콘 vs 금빛 회로", W / 2, sy + 142, `600 11px ${FONT.ui}`, "rgba(160,200,185,.6)", "center");
+    // 방식
+    const my = sy + 168;
+    button("m-cpu", 16, my, 220, 64, "CPU와 대결", { on: mode === "cpu", sub: "혼자서 한 판", fs: 20, fn: () => { mode = "cpu"; sfx.select(); } });
+    button("m-pvp", 244, my, 220, 64, "둘이서 대결", { on: mode === "pvp", sub: "마주 보고 한 판", fs: 20, fn: () => { mode = "pvp"; sfx.select(); } });
+    let y = my + 84;
+    if (mode === "cpu") {
+      txt("난이도", 20, y + 4, `15px ${FONT.kr}`, "#6fa58f");
+      y += 14;
+      LV.forEach((lv, i) => button("lv" + i, 16 + i * 152, y, 144, 64, lv.name, { on: level === i, sub: lv.sub, fs: 21, badge: wins[i] ? `${wins[i]}승` : "", fn: () => { level = i; sfx.select(); } }));
+      y += 88;
+      txt("내 색", 20, y + 4, `15px ${FONT.kr}`, "#6fa58f");
+      y += 14;
+      [["은빛", "먼저 둠"], ["무작위", "운에 맡김"], ["금빛", "나중에 둠"]].forEach(([a, b], i) => button("col" + i, 16 + i * 152, y, 144, 56, a, { on: colorPref === i, sub: b, fs: 18, fn: () => { colorPref = i; sfx.select(); } }));
+      y += 56;
+    } else {
+      rrect(16, y, W - 32, 150, 14); ctx.fillStyle = "rgba(4,20,15,.55)"; ctx.fill(); ctx.strokeStyle = "rgba(93,255,195,.2)"; ctx.lineWidth = 1.2; ctx.stroke();
+      // 작은 그림: 휴대폰을 사이에 둔 두 사람
+      const px = W / 2, py = y + 62;
+      rrect(px - 26, py - 44, 52, 88, 9); ctx.fillStyle = "#0b1512"; ctx.fill(); ctx.strokeStyle = "#5dffc3"; ctx.lineWidth = 2; ctx.stroke();
+      for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) { ctx.fillStyle = (i + j) % 2 ? "#14523c" : "#c0cbd0"; ctx.fillRect(px - 18 + i * 9, py - 18 + j * 9, 9, 9); }
+      txt("금빛 ▼", px, py - 54 + 0, `14px ${FONT.kr}`, "#ffcf3a", "center");
+      txt("▲ 은빛", px, py + 62, `14px ${FONT.kr}`, "#e6fff4", "center");
+      txt("휴대폰을 둘 사이에", 26, y + 50, `16px ${FONT.kr}`, "#cfe9dd");
+      txt("눕혀 두세요", 26, y + 72, `16px ${FONT.kr}`, "#cfe9dd");
+      txt("판은 돌아가지", W - 26, y + 50, `16px ${FONT.kr}`, "#cfe9dd", "right");
+      txt("않습니다", W - 26, y + 72, `16px ${FONT.kr}`, "#cfe9dd", "right");
+      txt("위쪽 글씨는 위쪽 사람 쪽으로 돌아 있습니다", W / 2, y + 140, `600 12px ${FONT.ui}`, "#6fa58f", "center");
+      y += 150;
+    }
+    const sb = Math.max(y + 28, Math.min(EY1 - 140, y + 90));
+    button("start", 60, sb, W - 120, 64, "시작", { primary: true, fs: 26, fn: () => startGame() });
+    txt("칩을 누르면 갈 수 있는 칸이 빛납니다 · 끌어서 옮겨도 됩니다", W / 2, sb + 92, `600 12px ${FONT.ui}`, "#6fa58f", "center");
+    ctx.restore();
+  }
+
+  function draw() {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    if (!bgCache) bgCache = buildBg();
+    ctx.drawImage(bgCache, Math.round((OX + EX0 * S) * DPR), Math.round((OY + EY0 * S) * DPR));
+    ctx.setTransform(S * DPR, 0, 0, S * DPR, OX * DPR, OY * DPR);
+    hits = [];
+    if (state === "title") { drawTitle(); return; }
+    drawBoard();
+    if (mode === "cpu") { drawCpuPanel(); drawPlayerPanel(human); }
+    else { drawPlayerPanel(0); withRot(() => drawPlayerPanel(1)); }
+    drawPops();
+    if (promo && state === "play") {
+      if (mode === "pvp" && promo.color === 1) withRot(drawPromo); else drawPromo();
+    }
+    if (state === "over") {
+      if (bannerHidden) {
+        const by = BY + BS + FR + 12 + 100;
+        button("showres", W / 2 - 80, Math.max(by, EY1 - 70), 160, 48, "결과 보기", { on: true, fn: () => { bannerHidden = false; } });
+      } else if (mode === "cpu") {
+        ctx.fillStyle = `rgba(2,8,6,${clamp((now - overAt - 0.3) / 0.4, 0, 1) * 0.45})`; ctx.fillRect(EX0, EY0, EX1 - EX0, EY1 - EY0);
+        drawBanner(human, BY + BS / 2, false);
+      } else {
+        ctx.fillStyle = `rgba(2,8,6,${clamp((now - overAt - 0.3) / 0.4, 0, 1) * 0.45})`; ctx.fillRect(EX0, EY0, EX1 - EX0, EY1 - EY0);
+        drawBanner(0, BY + BS * 0.75, true);
+        withRot(() => drawBanner(1, BY + BS * 0.75, true));
+      }
+    }
+  }
+
+  function frame(t) {
+    const dt = Math.min(0.05, (t - last) / 1000); last = t;
+    if (!document.hidden) { now += dt; update(dt); }
+    draw();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { FONT.kr = css("--kr"); FONT.num = css("--num"); FONT.ui = css("--ui"); boardCache = null; });
+
+  // ================= 테스트 훅 =================
+  window.__chess = {
+    get state() { return state; },
+    get fen() { return E.fen(); },
+    get turn() { return E.side ? "b" : "w"; },
+    get mode() { return mode; },
+    get level() { return level; },
+    get human() { return human; },
+    get thinking() { return thinking; },
+    get result() { return result ? Object.assign({}, result) : null; },
+    get lastText() { return lastText; },
+    get report() { return lastReport; },
+    get history() { return hist.map(h => h.uci); },
+    legal() { return E.legalMoves().map(E.uci); },
+    move(u) {
+      if (state !== "play") return false;
+      if (mode === "cpu" && (E.side !== human || thinking)) return false;
+      const ms = E.legalMoves().filter(m => E.uci(m) === String(u).toLowerCase() || (String(u).length === 4 && E.uci(m) === String(u).toLowerCase() + "q"));
+      if (!ms.length) return false;
+      promo = null; applyMove(ms[0]); return true;
+    },
+    start(o = {}) { startGame(o); return true; },
+    debug: {
+      setFen(fen) {
+        if (state === "title") { state = "play"; }
+        cancelCpu(); loadPos(fen); state = "play"; result = null; reported = false; lastReport = null; bannerHidden = false; boardCache = null;
+        const r = evalEnd(); if (r) endGame(r); else maybeCpu();
+        return E.fen();
+      },
+      think(ms) { thinkOverride = ms == null ? null : +ms; return thinkOverride; },
+      best(lv, ms) { return ask(startFen, hist.map(h => h.uci), { level: lv == null ? level : lv, ms: ms || 1500 }); },
+      perft(d, fen) { if (fen) { const X = ChessEngine(); X.load(fen); return X.perft(d); } const X = ChessEngine(); X.load(E.fen()); return X.perft(d); },
+      select(sqn) { const sq = (sqn.charCodeAt(1) - 49) * 16 + (sqn.charCodeAt(0) - 97); if (E.board[sq] && (E.board[sq] >> 3) === E.side) { selectSq(sq); return targets.map(E.uci); } return []; },
+      tap(sqn) {   // 화면에서 그 칸을 누른 것과 같은 좌표 (테스트용)
+        const sq = (sqn.charCodeAt(1) - 49) * 16 + (sqn.charCodeAt(0) - 97), p = sqXY(sq);
+        return { x: OX + (p.x + SQ / 2) * S, y: OY + (p.y + SQ / 2) * S };
+      },
+      get promo() { return promo ? { color: promo.color } : null; },
+      get hits() { return hits.map(h => ({ id: h.id, x: OX + (h.x + h.w / 2) * S, y: OY + (h.y + h.h / 2) * S })); },
+      get worker() { return !!worker; },
+      get now() { return now; },
+    },
+  };
+})();
+</script>
+</body>
+</html>
