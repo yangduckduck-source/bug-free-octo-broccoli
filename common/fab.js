@@ -38,7 +38,7 @@
     S.bugsGone = 1;
   }
 
-  const GAMES = { chip: "칩 쌓기", baseball: "야구왕", zero: "ZERO RUN", nn: "99", pin: "웨이퍼 핀볼", bond: "와이어 본딩", rail: "팹 물류" };
+  const GAMES = { chip: "칩 쌓기", baseball: "야구왕", zero: "ZERO RUN", nn: "99", pin: "웨이퍼 핀볼", bond: "와이어 본딩", rail: "팹 물류", chess: "반도체 체스" };
 
   // ---------- 웨이퍼 정산: 한 판 기록 → 웨이퍼 ----------
   const EARN = {
@@ -50,6 +50,7 @@
     pin: s => Math.floor((s.score || 0) / 12000),                                     // 3만 점 2장 · 6만 점 5장
     bond: s => Math.floor((s.chips || 0) / 2) + Math.floor((s.bonds || 0) / 40),       // 칩 6개(본딩 70) 4장
     rail: s => Math.floor((s.score || 0) / 10),                                        // 30점 3장 · 60점 6장
+    chess: s => !s.mode ? 1 : s.win ? [2, 4, 7][s.level] || 2 : s.draw ? 2 : 1,          // CPU 승: 인턴 2 · 책임 4 · 팹장 7 (둘이서는 1장)
   };
 
   // ---------- 오늘의 공정: 날마다 서로 다른 게임에서 세 가지 ----------
@@ -70,6 +71,8 @@
     { id: "bondPf", g: "bond", k: "perfect", t: 30, mode: "sum", label: "와이어 본딩 딱! 30번", r: 30 },
     { id: "rail20", g: "rail", k: "score", t: 20, mode: "max", label: "팹 물류 한 판 20점", r: 35 },
     { id: "rail50", g: "rail", k: "delivered", t: 50, mode: "sum", label: "팹 물류 웨이퍼 통 50개 배송", r: 30 },
+    { id: "chessWin", g: "chess", k: "win", t: 1, mode: "sum", label: "체스에서 CPU 1번 이기기", r: 35 },
+    { id: "chess2", g: "chess", k: "plays", t: 2, mode: "sum", label: "반도체 체스 2판", r: 25 },
   ];
   const ALL_DONE_BONUS = 60;
   function seeded(str) { let h = 2166136261; for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619); } return () => { h = Math.imul(h ^ (h >>> 15), 2246822507); h = Math.imul(h ^ (h >>> 13), 3266489909); return ((h ^= h >>> 16) >>> 0) / 4294967296; }; }
@@ -251,6 +254,21 @@
     cum("railD5000", "rail", "delivered", 5000, "통 5,000개", "누적 배송 5,000개", 500),
     cum("railG10", "rail", "plays", 10, "관제실 견습", "팹 물류 10판", 20),
     cum("railG100", "rail", "plays", 100, "관제실 반장", "팹 물류 100판", 150),
+    // ----- 반도체 체스 -----
+    { id: "chessW0", g: "chess", label: "인턴 격파", desc: "CPU 인턴을 이기기", r: 20, ok: (g, s) => g === "chess" && s.mode && s.win && s.level >= 0 },
+    { id: "chessW1", g: "chess", label: "책임 격파", desc: "CPU 책임을 이기기", r: 80, ok: (g, s) => g === "chess" && s.mode && s.win && s.level >= 1 },
+    { id: "chessW2", g: "chess", label: "팹장 격파", desc: "CPU 팹장을 이기기", r: 300, ok: (g, s) => g === "chess" && s.mode && s.win && s.level >= 2 },
+    { id: "chessMate", g: "chess", label: "체크메이트", desc: "CPU를 체크메이트로 이기기", r: 30, ok: (g, s) => g === "chess" && s.mode && s.mate },
+    { id: "chessFast", g: "chess", label: "속공 설계", desc: "25수 안에 CPU를 체크메이트", r: 120, ok: (g, s) => g === "chess" && s.mode && s.mate && s.moves <= 25 },
+    { id: "chessPromo", g: "chess", label: "트랜지스터의 꿈", desc: "트랜지스터(폰)를 끝까지 보내 승진", r: 30, ok: (g, s) => g === "chess" && s.promo >= 1 },
+    { id: "chessCastle", g: "chess", label: "칩 재배치", desc: "캐슬링 하기", r: 10, ok: (g, s) => g === "chess" && s.castle },
+    { id: "chessDraw", g: "chess", label: "무승부 협정", desc: "CPU와 비기기", r: 20, ok: (g, s) => g === "chess" && s.mode && s.draw },
+    { id: "chessPvp", g: "chess", label: "마주 앉은 두 엔지니어", desc: "둘이서 한 판 두기", r: 20, ok: (g, s) => g === "chess" && s.mode === 0 },
+    cum("chessWc10", "chess", "win", 10, "CPU 10승", "CPU 상대 누적 10승", 100),
+    cum("chessWc50", "chess", "win", 50, "CPU 50승", "CPU 상대 누적 50승", 300),
+    cum("chessW2c5", "chess", "w2", 5, "팹장 킬러", "팹장 상대 누적 5승", 500),
+    cum("chessG10", "chess", "plays", 10, "설계실 견습", "반도체 체스 10판", 20),
+    cum("chessG100", "chess", "plays", 100, "설계실 반장", "반도체 체스 100판", 150),
   ];
 
   // ---------- 직급: 누적 웨이퍼로 승진한다 ----------
@@ -351,6 +369,7 @@
     rollDay();
     const tot = S.tot[g] || (S.tot[g] = {}), best = S.best[g] || (S.best[g] = {});
     s = Object.assign({ plays: 1 }, s);
+    if (g === "chess" && s.win && s.level >= 0) s["w" + s.level] = 1;   // 난이도별 승수도 따로 쌓는다
     for (const k in s) {
       const v = typeof s[k] === "boolean" ? (s[k] ? 1 : 0) : +s[k] || 0;
       tot[k] = (tot[k] || 0) + v; best[k] = Math.max(best[k] || 0, v);
