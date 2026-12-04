@@ -523,7 +523,7 @@
     cv.width = Math.round(w * DPR); cv.height = Math.round(h * DPR);
     S = Math.min(w / W, h / H); OX = (w - W * S) / 2; OY = (h - H * S) / 2;
     EX0 = -OX / S; EX1 = W + OX / S; EY0 = -OY / S; EY1 = H + OY / S;
-    bgCache = null; boardCache = null; sprites.clear();
+    [bgCache, boardCache].forEach(c => { if (c) c.width = c.height = 0; }); bgCache = null; boardCache = null; sprites.forEach(c => { c.width = c.height = 0; }); sprites.clear();
   }
   addEventListener("resize", fit);
   if (window.visualViewport) visualViewport.addEventListener("resize", fit);
@@ -737,13 +737,13 @@
     if (!s) {
       s = document.createElement("canvas"); s.width = s.height = px;
       const g = s.getContext("2d"); g.scale(px / 100, px / 100); drawArt(g, code & 7, code >> 3);
-      if (sprites.size > 300) sprites.clear();
+      if (sprites.size > 120) { sprites.forEach(c => { c.width = c.height = 0; }); sprites.clear(); }
       sprites.set(k, s);
     }
     return s;
   }
   function drawPc(code, x, y, size) {
-    const px = Math.max(8, Math.round(size * S * DPR));
+    const px = Math.max(8, Math.ceil(size * S * DPR / 4) * 4);
     ctx.drawImage(sprite(code, px), x, y, size, size);
   }
   // 판 위의 말: 둘이서 마주 볼 때는 위쪽 사람(금빛)의 말을 180° 돌려 그 사람 쪽에서 똑바로 보이게
@@ -800,6 +800,28 @@
   }
   const isHumanTurn = () => state === "play" && (mode === "pvp" || E.side === human) && !thinking;
 
+  // ================= 오류 기록 =================
+  // 튕김·멈춤을 나중에 확인할 수 있게 이 기기 안(localStorage)에 최근 10건을 남긴다. 주소에 ?log 를 붙이면 화면에 보여 준다
+  const errSeen = new Set();
+  function logErr(e, where) {
+    try {
+      const msg = String((e && (e.message || e.reason && e.reason.message)) || e), key = where + msg;
+      if (errSeen.has(key)) return; errSeen.add(key);
+      const L = JSON.parse(store.get("chess.errlog") || "[]");
+      L.push({ at: new Date().toISOString(), where, msg, stack: String((e && e.stack) || "").split("\n").slice(0, 4).join(" | "),
+        mode, level, ply: hist.length, fen: (() => { try { return E.fen(); } catch (x) { return "?"; } })(), ua: navigator.userAgent });
+      store.set("chess.errlog", JSON.stringify(L.slice(-10)));
+    } catch (x) {}
+  }
+  addEventListener("error", e => logErr(e.error || e.message, "window"));
+  addEventListener("unhandledrejection", e => logErr(e.reason, "promise"));
+  if (/[?&]log\b/.test(location.search)) addEventListener("load", () => {
+    const pre = document.createElement("pre");
+    pre.style.cssText = "position:fixed;inset:10px;z-index:99;overflow:auto;background:#020806;color:#cfe9dd;border:1px solid #5dffc3;padding:12px;font:12px/1.5 monospace;white-space:pre-wrap";
+    pre.textContent = "반도체 체스 오류 기록 (최근 10건)\n\n" + (store.get("chess.errlog") || "기록 없음").replace(/},{/g, "},\n\n{");
+    document.body.appendChild(pre);
+  });
+
   // ================= CPU (웹 워커) =================
   let worker = null, wid = 0;
   const pending = new Map();
@@ -814,8 +836,10 @@
   }
   worker = makeWorker();
   function localThink(fen, moves, opts) {
-    const X = ChessEngine(); X.load(fen); moves.forEach(u => { const m = X.fromUci(u); if (m) X.make(m); });
-    return X.think(Object.assign({}, opts, { ms: Math.min(opts.ms || 1500, 800) }));
+    try {
+      const X = ChessEngine(); X.load(fen); moves.forEach(u => { const m = X.fromUci(u); if (m) X.make(m); });
+      return X.think(Object.assign({}, opts, { ms: Math.min(opts.ms || 1500, 800) }));
+    } catch (e) { logErr(e, "think"); return { move: null }; }
   }
   function ask(fen, moves, opts) {
     return new Promise(res => {
@@ -833,14 +857,17 @@
     const t0 = performance.now(), ov = thinkOverride;
     const ms = ov != null ? ov : 1500;
     const minDelay = ov != null ? Math.min(ov, 400) : [650, 600, 420][level] + Math.random() * 350;
-    ask(startFen, hist.map(h => h.uci), { level, ms }).then(r => {
+    ask(startFen, hist.map(h => h.uci), { level, ms }).catch(e => { logErr(e, "ask"); return { move: null }; }).then(r => {
       if (job !== cpuJob || state !== "play") return;
       const wait = Math.max(0, minDelay - (performance.now() - t0));
       setTimeout(() => {
         if (job !== cpuJob || state !== "play") return;
         thinking = false;
-        const m = r && r.move ? E.fromUci(r.move) : 0;
-        if (m) applyMove(m); else { const L = E.legalMoves(); if (L.length) applyMove(L[0]); }
+        try {
+          if (r && r.err) logErr(r.err, "worker");
+          const m = r && r.move ? E.fromUci(r.move) : 0;
+          if (m) applyMove(m); else { const L = E.legalMoves(); if (L.length) applyMove(L[0]); }
+        } catch (e) { logErr(e, "cpuMove"); }
       }, wait);
     });
   }
@@ -1457,10 +1484,10 @@
   }
 
   function frame(t) {
+    requestAnimationFrame(frame);   // 먼저 다음 장을 예약: 이번 장에서 오류가 나도 화면이 얼지 않는다
     const dt = Math.min(0.05, (t - last) / 1000); last = t;
-    if (!document.hidden) { now += dt; update(dt); }
-    draw();
-    requestAnimationFrame(frame);
+    try { if (!document.hidden) { now += dt; update(dt); } draw(); }
+    catch (e) { logErr(e, "frame"); }
   }
   requestAnimationFrame(frame);
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { FONT.kr = css("--kr"); FONT.num = css("--num"); FONT.ui = css("--ui"); boardCache = null; });
